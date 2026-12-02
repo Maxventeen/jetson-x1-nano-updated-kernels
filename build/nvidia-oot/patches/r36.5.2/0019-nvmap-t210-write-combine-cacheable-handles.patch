@@ -1,0 +1,63 @@
+From: Nano port
+Subject: nvmap: map CPU-cacheable handles write-combined on Tegra210 (non-coherent GPU)
+
+r36 userspace (libnvrm_mem, NVIDIA GL) is built for Orin, whose GPU is
+IO-coherent, and never requests cache maintenance: on the Nano under GNOME 42
+the user cache-flush counters stayed at zero while buffers were allocated.
+Handles the libraries ask to be CPU-cacheable (e.g. texture upload staging)
+then keep the CPU's writes in the cache, and the GM20B reads stale memory:
+blocks of garbage in everything uploaded from the CPU (gnome-terminal's
+wl_shm buffers, glyphs, shadows).
+
+On Tegra210, allocate such handles write-combined, so CPU writes reach RAM
+without explicit maintenance. Module parameter force_write_combine overrides
+(-1 auto, 0 off, 1 on). Handles wrapping existing user memory (from_va) keep
+the process's own mapping and are unchanged.
+
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_alloc.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_alloc.c
+@@ -29,6 +29,35 @@
+ #include "nvmap_priv.h"
+ #include <linux/mm.h>
+ #include <linux/sched/mm.h>
++#include <linux/of.h>
++#include <linux/moduleparam.h>
++
++/*
++ * Tegra210 (Jetson Nano port): the GPU and the other engines are not IO-coherent,
++ * but r36 userspace is built for Orin, which is, and never asks nvmap for cache
++ * maintenance (the user cache-flush counters stay at zero). CPU writes to a
++ * CPU-cacheable buffer then stay in the cache and the GPU reads stale memory:
++ * blocks of garbage in every texture uploaded from the CPU (wl_shm clients,
++ * glyphs). Map such buffers write-combined instead, so CPU writes reach RAM.
++ * force_write_combine: -1 auto (on for Tegra210), 0 off, 1 on.
++ */
++static int force_write_combine = -1;
++module_param(force_write_combine, int, 0644);
++MODULE_PARM_DESC(force_write_combine,
++	"map CPU-cacheable handles write-combined (-1 auto: Tegra210, 0 off, 1 on)");
++
++static u32 nvmap_cache_flags_for_soc(u32 flags)
++{
++	u32 cache = flags & NVMAP_HANDLE_CACHE_FLAG;
++	int force = force_write_combine;
++
++	if (force < 0)
++		force = of_machine_is_compatible("nvidia,tegra210");
++	if (force && (cache == NVMAP_HANDLE_CACHEABLE ||
++		      cache == NVMAP_HANDLE_INNER_CACHEABLE))
++		return NVMAP_HANDLE_WRITE_COMBINE;
++	return cache;
++}
+ 
+ bool nvmap_convert_carveout_to_iovmm;
+ bool nvmap_convert_iovmm_to_carveout;
+@@ -927,7 +956,7 @@
+ 	if (heap_mask & (NVMAP_HEAP_CARVEOUT_VPR | ~nvmap_dev->cpu_access_mask))
+ 		h->flags = NVMAP_HANDLE_UNCACHEABLE;
+ 	else
+-		h->flags = (flags & NVMAP_HANDLE_CACHE_FLAG);
++		h->flags = nvmap_cache_flags_for_soc(flags);
+ 	h->align = max_t(size_t, align, L1_CACHE_BYTES);
+ 	h->peer = peer;
+ 	tag = flags >> 16;

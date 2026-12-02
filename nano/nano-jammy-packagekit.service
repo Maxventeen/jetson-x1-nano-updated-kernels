@@ -1,0 +1,25 @@
+# PackageKit from the 22.04 userspace (/opt/jammy) on the mainline kernel, so GNOME Software and
+# pkcon in the GNOME 42 session install 22.04 packages into /opt/jammy. Mainline boots only
+# (/run/nano-mainline): there the host's 18.04 packagekit.service is masked for this boot (reverts
+# at reboot). The host's polkitd authorises requests: 22.04 PackageKit uses the same action IDs as
+# the host's 18.04 policy file. Stock 4.9 is untouched.
+[Unit]
+Description=PackageKit (22.04 userspace in /opt/jammy) for the mainline kernel
+ConditionPathExists=/run/nano-mainline
+After=nano-mainline-flag.service dbus.service polkit.service
+Conflicts=packagekit.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.PackageKit
+ExecStartPre=/bin/systemctl mask --runtime packagekit.service
+RootDirectory=/opt/jammy
+MountAPIVFS=yes
+# /tmp and /var/tmp: clients in the session sandbox (which shares the host's) create the debconf
+# "frontend-socket" there and packagekitd checks the path ("frontend-socket does not exist").
+BindPaths=/run /tmp /var/tmp
+ExecStart=/usr/libexec/packagekitd --disable-timer
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

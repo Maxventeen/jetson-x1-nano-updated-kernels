@@ -1,0 +1,8 @@
+[Unit]
+Description=polkit password bridge (one authentication)
+
+[Service]
+ExecStart=/usr/local/sbin/nano-polkit-helper-bridge
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

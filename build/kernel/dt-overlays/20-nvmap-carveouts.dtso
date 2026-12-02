@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+// the node NVIDIA's OOT nvmap probes on ("nvidia,carveouts"). Without it nvmap.ko
+// loads but never probes, so /dev/nvmap does not appear. Stock L4T 32.7.6 also lists the
+// VPR (protected video) and IRAM carveouts here; neither is needed yet, so nvmap runs with
+// its IOMMU/system heaps only. iommus: stock L4T uses swgroup HC (host1x) for this device.
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/memory/tegra210-mc.h>
+
+&{/} {
+	tegra-carveouts {
+		compatible = "nvidia,carveouts";
+		iommus = <&mc TEGRA_SWGROUP_HC>;
+		status = "okay";
+	};
+};

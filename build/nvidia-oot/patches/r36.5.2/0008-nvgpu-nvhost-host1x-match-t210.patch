@@ -1,0 +1,18 @@
+From: Nano port
+Subject: nvgpu: nvhost_host1x: match the Tegra210 host1x
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/nvhost_host1x.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/nvhost_host1x.c
+@@ -38,6 +38,12 @@
+ #define TEGRA234_SYNCPT_SHIM_SIZE 0x04000000
+ 
+ static const struct of_device_id host1x_match[] = {
++	/*
++	 * Tegra210 (host1x05, with the OOT host1x driver). GM20B increments
++	 * syncpoints with host methods in the pushbuffer, so it needs none of
++	 * the T194+ syncpoint shim aperture handled further down.
++	 */
++	{ .compatible = "nvidia,tegra210-host1x", },
+ 	{ .compatible = "nvidia,tegra186-host1x", },
+ 	{ .compatible = "nvidia,tegra194-host1x", },
+ 	{ .compatible = "nvidia,tegra234-host1x", },

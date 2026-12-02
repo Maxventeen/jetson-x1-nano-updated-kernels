@@ -1,0 +1,53 @@
+From: Nano port
+Subject: drm/tegra: nvdec: hold the fuse and kfuse clocks on Tegra210
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
+@@ -83,6 +83,13 @@
+ 	bool supports_timestamping;
+ 	bool has_riscv;
+ 	bool has_extra_clocks;
++	/*
++	 * Tegra210 on mainline: hold the fuse and kfuse clocks while NVDEC runs.
++	 * NVDEC takes fuse values and its KFUSE keys as it leaves reset; stock 4.9
++	 * keeps both clocks on permanently, mainline gates them, and NVDEC
++	 * register accesses then fault.
++	 */
++	bool has_fuse_clock;
+ 	const struct nvdec_cg_reg *cg_regs;
+ };
+ 
+@@ -296,6 +303,14 @@
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	/*
++	 * clk_round_rate(min_rate + 1) is the next step up on BPMP-managed clocks
++	 * (Orin), but plain divider clocks (Tegra210) round it back down to
++	 * min_rate: a zero margin would loop here forever.
++	 */
++	if (margin == 0)
++		margin = max_rate > min_rate ? DIV_ROUND_UP(max_rate - min_rate, 16) : 1;
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvdec->dev, rate, 0);
+ 		rate += margin;
+@@ -738,6 +753,7 @@
+ 	.firmware = NVIDIA_TEGRA_210_NVDEC_FIRMWARE,
+ 	.version = 0x21,
+ 	.supports_sid = false,
++	.has_fuse_clock = true,
+ };
+ 
+ #define NVIDIA_TEGRA_186_NVDEC_FIRMWARE "nvidia/tegra186/nvdec.bin"
+@@ -826,6 +842,10 @@
+ 		nvdec->num_clks = 3;
+ 		nvdec->clks[1].id = "fuse";
+ 		nvdec->clks[2].id = "tsec_pka";
++	} else if (nvdec->config->has_fuse_clock) {
++		nvdec->num_clks = 3;
++		nvdec->clks[1].id = "fuse";
++		nvdec->clks[2].id = "kfuse";
+ 	}
+ 
+ 	err = devm_clk_bulk_get(dev, nvdec->num_clks, nvdec->clks);

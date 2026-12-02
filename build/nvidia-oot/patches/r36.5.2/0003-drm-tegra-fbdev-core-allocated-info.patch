@@ -1,0 +1,17 @@
+From: Nano port
+Subject: drm/tegra: fbdev: use core-allocated helper->info when drm_fb_helper_alloc_info() is gone
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/fbdev.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/fbdev.c
+@@ -124,6 +124,11 @@
+ 
+ #if defined(NV_DRM_FB_HELPER_ALLOC_INFO_PRESENT) /* Linux v6.2 */
+ 	info = drm_fb_helper_alloc_info(helper);
++#elif defined(NV_DRM_FB_HELPER_STRUCT_HAS_INFO_ARG)
++	/* drm_fb_helper_alloc_info() is gone: the DRM core allocates helper->info */
++	info = helper->info;
++	if (!info)
++		info = ERR_PTR(-ENOMEM);
+ #else
+ 	info = drm_fb_helper_alloc_fbi(helper);
+ #endif

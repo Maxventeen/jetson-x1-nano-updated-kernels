@@ -1,0 +1,61 @@
+From: Nano port
+Subject: nvgpu: map buffers with their incompressible kind by default (r36 userspace vs GM20B compression)
+
+r36 userspace (NVIDIA GL 540, built for Orin) updates parts of compressed
+textures by a CPU read-modify-write of whole tiles and reads the raw
+compressed bytes as pixels. On the Nano every glTexSubImage2D then corrupts
+neighbouring pixels: GNOME 42 showed blocks of garbage in every window and
+icon. phase6/nano/tex-probe.c reproduces it off-screen: thousands of bad
+pixels per round with compressible maps, none without.
+
+Drop the compressible kind from GPU mappings that also carry an
+incompressible one, so no surface is compressed while CBC stays initialised.
+(Clearing NVGPU_SUPPORT_COMPRESSION on GM20B instead hangs the first
+power-on.) Module parameter gm20b_compressible_maps (runtime-writable,
+default off) restores compression.
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/module.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/module.c
+@@ -108,6 +108,19 @@
+ #define CREATE_TRACE_POINTS
+ #include <nvgpu/trace.h>
+ 
++/*
++ * Nano port (GM20B): map every buffer with its incompressible kind (when userspace
++ * supplied one), so nothing is compressed while CBC itself stays initialised.
++ * r36 userspace (built for Orin) updates parts of compressed textures by CPU
++ * read-modify-write of whole tiles and reads the raw compressed bytes as pixels:
++ * every glTexSubImage2D corrupts neighbouring pixels (phase6 tex-probe: thousands
++ * of bad pixels per round with compression, none without). Default off;
++ * gm20b_compressible_maps=1 restores compression (runtime-writable).
++ */
++bool nvgpu_compressible_maps;
++module_param_named(gm20b_compressible_maps, nvgpu_compressible_maps, bool, 0644);
++MODULE_PARM_DESC(gm20b_compressible_maps, "allow compressible kinds in GPU maps (default off: r36 userspace corrupts compressed textures on GM20B)");
++
+ char *nvgpu_devfreq_timer = "";
+ module_param_named(devfreq_timer, nvgpu_devfreq_timer, charp, 0400);
+ MODULE_PARM_DESC(devfreq_timer,
+--- a/nvgpu/drivers/gpu/nvgpu/common/mm/vm.c
++++ b/nvgpu/drivers/gpu/nvgpu/common/mm/vm.c
+@@ -43,6 +43,9 @@
+ #include <nvgpu/nvhost.h>
+ #include <nvgpu/string.h>
+ 
++/* Nano port: module parameter gm20b_compressible_maps (os/linux/module.c) */
++extern bool nvgpu_compressible_maps;
++
+ struct nvgpu_ctag_buffer_info {
+ 	u64			size;
+ 	u32			pgsz_idx;
+@@ -1198,6 +1201,10 @@
+ 		}
+ 		goto kind_done;
+ 	}
++	/* Nano port: os/linux/module.c, gm20b_compressible_maps */
++	if (!nvgpu_compressible_maps && binfo_ptr->incompr_kind >= 0)
++		binfo_ptr->compr_kind = NVGPU_KIND_INVALID;
++
+ 	err = nvgpu_vm_compute_compression(vm, binfo_ptr);
+ 	if (err != 0) {
+ 		nvgpu_err(g, "failure setting up compression");

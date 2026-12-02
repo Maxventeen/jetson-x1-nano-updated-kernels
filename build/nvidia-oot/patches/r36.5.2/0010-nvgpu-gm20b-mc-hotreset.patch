@@ -1,0 +1,111 @@
+From: Nano port
+Subject: nvgpu: gm20b: mainline power-up: MC client flush/release, fuse clock
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
+@@ -532,6 +532,7 @@
+ 
+ static struct {
+ 	struct regulator *vdd;
++	struct reset_control *mc_rst;	/* GPU memory-client hot reset */
+ 	bool powered;
+ } gm20b_mainline;
+ 
+@@ -558,6 +559,24 @@
+ 		}
+ 		gm20b_mainline.vdd = vdd;
+ 	}
++	if (!gm20b_mainline.mc_rst) {
++		/*
++		 * The memory controller holds the GPU client in hot reset
++		 * while the GPU is off (stock L4T: tegra_mc_flush() before
++		 * railgating, tegra_mc_flush_done() after power-up). Left
++		 * asserted, the first BAR0 read raises an SError. DT:
++		 * resets = <... &mc TEGRA210_MC_RESET_GPU>, reset-names "mc".
++		 */
++		struct reset_control *mc =
++			devm_reset_control_get_exclusive(dev, "mc");
++
++		if (IS_ERR(mc)) {
++			nvgpu_err(g, "no \"mc\" reset (GPU memory client): %ld",
++				  PTR_ERR(mc));
++			return PTR_ERR(mc);
++		}
++		gm20b_mainline.mc_rst = mc;
++	}
+ 	if (!platform->clk_reset) {
+ 		struct clk *gate = clk_get(dev, "gpu");
+ 
+@@ -595,6 +614,14 @@
+ 	if (ret)
+ 		goto err_pwr;
+ 	clk_set_rate(platform->clk[1], 204000000);
++	/*
++	 * The fuse block streams the GPU's fuses to it as it leaves reset;
++	 * stock L4T enables the fuse clock here too. Mainline's fuse driver
++	 * gates that clock while idle, so hold it on while the GPU is up.
++	 */
++	ret = clk_prepare_enable(platform->clk[3]);
++	if (ret)
++		goto err_fuse;
+ 	udelay(10);
+ 
+ 	platform->reset_assert(dev);
+@@ -610,6 +637,26 @@
+ 	platform->reset_deassert(dev);
+ 	udelay(10);
+ 
++	/*
++	 * Flush, then release, the GPU memory client now that the GPU is
++	 * clocked and out of reset (stock: tegra_mc_flush() then
++	 * tegra_mc_flush_done()). A plain deassert is not enough: after boot
++	 * the control bit is already clear but the status stays latched, and
++	 * BAR0 reads still fault. The assert/deassert edge clears it.
++	 */
++	ret = reset_control_assert(gm20b_mainline.mc_rst);
++	if (ret) {
++		nvgpu_err(g, "cannot flush GPU memory client: %d", ret);
++		goto err_clamp;
++	}
++	udelay(10);
++	ret = reset_control_deassert(gm20b_mainline.mc_rst);
++	if (ret) {
++		nvgpu_err(g, "cannot release GPU memory-client reset: %d", ret);
++		goto err_clamp;
++	}
++	udelay(10);
++
+ 	gm20b_mainline.powered = true;
+ 	nvgpu_info(g, "GPU powered (mainline path): vdd %d uV, ref %lu Hz, pwr %lu Hz",
+ 		   regulator_get_voltage(gm20b_mainline.vdd),
+@@ -617,6 +664,8 @@
+ 	return 0;
+ 
+ err_clamp:
++	clk_disable_unprepare(platform->clk[3]);
++err_fuse:
+ 	clk_disable_unprepare(platform->clk[1]);
+ err_pwr:
+ 	clk_disable_unprepare(platform->clk[0]);
+@@ -634,8 +683,12 @@
+ 	if (!gm20b_mainline.powered)
+ 		return 0;
+ 
++	/* flush and hold the GPU memory client first, as stock does */
++	reset_control_assert(gm20b_mainline.mc_rst);
++	udelay(10);
+ 	platform->reset_assert(dev);
+ 	udelay(10);
++	clk_disable_unprepare(platform->clk[3]);
+ 	clk_disable_unprepare(platform->clk[1]);
+ 	clk_disable_unprepare(platform->clk[0]);
+ 	clk_disable_unprepare(platform->clk_reset);
+@@ -650,7 +703,7 @@
+ 	"ref",	/* gpu_ref */
+ 	"pwr",	/* pll_p_out5 */
+ 	NULL,	/* emc: no client on mainline */
+-	NULL,	/* fuse: handled by the mainline fuse driver */
++	"fuse",	/* fuse: must run while the GPU leaves reset (see unrailgate) */
+ };
+ #endif /* !CONFIG_TEGRA_DVFS */
+ 

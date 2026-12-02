@@ -1,0 +1,12 @@
+[Unit]
+Description=Display stack and Xorg config for the mainline (*-nano) kernel
+After=local-fs.target systemd-udevd.service
+Before=display-manager.service gdm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nano-mainline-display
+
+[Install]
+WantedBy=graphical.target

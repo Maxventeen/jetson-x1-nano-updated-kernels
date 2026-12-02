@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Installed as /usr/local/sbin/nano-mainline-display; run by nano-mainline-display.service
+# before the display manager. On a mainline (*-nano) kernel only: load the display stack
+# (NVIDIA's OOT host1x/nvmap/tegra-drm from /opt/nano-oot/<rel>/ if present, else the in-tree
+# tegra_drm), then bind-mount the modesetting Xorg config over L4T's NVIDIA one. A bind mount
+# lasts until reboot, so the stock 4.9 kernel always sees L4T's original /etc/X11/xorg.conf.
+set -uo pipefail
+REL=$(uname -r)
+[[ $REL == *-nano ]] || exit 0
+OOT=/opt/nano-oot/$REL
+log() { echo "nano-mainline-display: $*"; }
+
+if [[ -d $OOT ]]; then
+  for m in drm drm_kms_helper drm_display_helper cec drm_dp_aux_bus; do modprobe "$m"; done
+  for m in nvhwpm host1x host1x-fence host1x-nvhost nvsciipc nvmap tegra-drm; do
+    grep -q "^${m//-/_} " /proc/modules || insmod "$OOT/$m.ko" || { log "insmod $m failed"; exit 1; }
+  done
+  log "OOT display stack loaded from $OOT"
+else
+  modprobe tegra_drm && log "in-tree tegra_drm loaded"
+fi
+
+for _ in $(seq 1 50); do [[ -c /dev/dri/card0 ]] && break; sleep 0.1; done
+[[ -c /dev/dri/card0 ]] || { log "no /dev/dri/card0"; exit 1; }
+
+if ! findmnt -rno TARGET /etc/X11/xorg.conf >/dev/null 2>&1; then
+  mount --bind /etc/X11/xorg.conf.mainline /etc/X11/xorg.conf && log "Xorg: modesetting config active"
+fi

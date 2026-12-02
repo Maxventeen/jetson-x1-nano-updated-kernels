@@ -1,0 +1,24 @@
+From: Nano port
+Subject: nvgpu: gm20b: register gpcclk without a device on mainline (prepare_lock deadlock)
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
+@@ -1001,7 +1001,18 @@
+ 
+ 	/* Data in .init is copied by clk_register(), so stack variable OK */
+ 	clk->hw.init = &init;
++#if !defined(CONFIG_TEGRA_DVFS)
++	/*
++	 * No device: with one, the clock core runtime-resumes the GPU while
++	 * holding the global prepare lock. Resuming the GPU powers its rail,
++	 * and on the Nano vdd_gpu is a PWM regulator whose controller needs
++	 * that same lock for its own runtime PM: deadlock. nvgpu manages the
++	 * GPU's power itself.
++	 */
++	c = clk_register(NULL, &clk->hw);
++#else
+ 	c = clk_register(dev_from_gk20a(g), &clk->hw);
++#endif
+ 	if (IS_ERR(c)) {
+ 		nvgpu_err(g, "Failed to register GPCPLL clock");
+ 		return -EINVAL;

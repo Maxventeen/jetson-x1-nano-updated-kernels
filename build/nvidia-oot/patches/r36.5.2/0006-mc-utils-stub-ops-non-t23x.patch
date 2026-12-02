@@ -1,0 +1,52 @@
+From: Nano port
+Subject: mc-utils: load with stub ops on non-T23x SoCs instead of -ENODEV
+
+--- a/nvidia-oot/drivers/platform/tegra/mc-utils/mc-utils.c
++++ b/nvidia-oot/drivers/platform/tegra/mc-utils/mc-utils.c
+@@ -327,6 +327,29 @@
+ 	return val;
+ }
+ 
++static unsigned long mc_utils_stub_ul(unsigned long x)
++{
++	return 0;
++}
++
++static enum dram_types mc_utils_stub_dram_types(void)
++{
++	return DRAM_TYPE_INVAL;
++}
++
++static u8 mc_utils_stub_num_channels(void)
++{
++	return 0;
++}
++
++static struct mc_utils_ops mc_utils_stub_ops = {
++	.emc_freq_to_bw = mc_utils_stub_ul,
++	.emc_bw_to_freq = mc_utils_stub_ul,
++	.tegra_dram_types = mc_utils_stub_dram_types,
++	.get_dram_num_channels = mc_utils_stub_num_channels,
++	.dram_clk_to_mc_clk = mc_utils_stub_ul,
++};
++
+ static struct mc_utils_ops mc_utils_t23x_ops = {
+ 	.emc_freq_to_bw = emc_freq_to_bw_t23x,
+ 	.emc_bw_to_freq = emc_bw_to_freq_t23x,
+@@ -397,8 +420,14 @@
+ 		ops = &mc_utils_t23x_ops;
+ 		return tegra_mc_utils_init_t23x();
+ 	}
+-	pr_err("mc-utils: Not able to find SOC DT node\n");
+-	return -ENODEV;
++	/*
++	 * Other SoCs (e.g. Tegra210): load with stub ops instead of failing, so
++	 * modules that only link against these helpers (nvgpu: used by its Orin
++	 * platform code alone) still load. Callers get "unknown" answers.
++	 */
++	pr_info("mc-utils: no T23x MC on this SoC, using stub ops\n");
++	ops = &mc_utils_stub_ops;
++	return 0;
+ }
+ module_init(tegra_mc_utils_init);
+ 

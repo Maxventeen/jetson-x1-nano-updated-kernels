@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore extlinux DEFAULT after a one-shot mainline trial boot
+Documentation=file:///usr/local/sbin/mainline-trial-revert
+DefaultDependencies=no
+After=local-fs.target
+# Before udev loads modules: a module that hangs the board must not stop the fallback.
+Before=sysinit.target systemd-udev-trigger.service shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/boot/extlinux/mainline-trial
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mainline-trial-revert
+
+[Install]
+WantedBy=sysinit.target

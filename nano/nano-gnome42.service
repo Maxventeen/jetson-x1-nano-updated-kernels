@@ -1,0 +1,43 @@
+[Unit]
+Description=GNOME 42 on NVIDIA GL (22.04 userspace, mainline kernel) on tty8
+Documentation=file:///usr/local/bin/nano-gnome42
+# Runs only when nano-gnome42-select.service chose it for this boot (mainline kernel and
+# /etc/nano-gnome42.enable), or when started by hand: then stop gdm first.
+After=systemd-user-sessions.service plymouth-quit-wait.service nano-mainline-display.service nano-mainline-gpu.service nano-gnome42-select.service
+# after PackageKit: its start restarts polkit once, and GNOME Shell's polkit agent must register after
+After=nano-jammy-packagekit.service
+Wants=nano-mainline-gpu.service
+Conflicts=getty@tty8.service
+After=getty@tty8.service
+ConditionPathExists=/run/nano-gnome42-active
+
+[Service]
+Type=simple
+# install-gnome42.sh replaces this with the desktop user (the one who ran sudo, or NANO_USER)
+User=CHANGEME
+WorkingDirectory=~
+# A real logind session on seat0/tty8, so mutter can take the DRM and input devices. tty8, not
+# tty2: logind auto-spawns a getty on tty1-6 when one is switched to before our session exists,
+# and that getty hung up the session (SIGHUP) at boot.
+PAMName=login
+TTYPath=/dev/tty8
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty8
+UtmpMode=user
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user XDG_SEAT=seat0 XDG_VTNR=8
+ExecStartPre=+/bin/chvt 8
+ExecStart=/usr/local/bin/nano-gnome42
+# Logout or failure: hand the screen back to gdm (whose drop-in skips it while the flag exists).
+# End the session's logind session too: its processes (the private session bus, at-spi, portals)
+# live in the session scope, not this unit's cgroup, and were left behind on every restart.
+ExecStopPost=+/bin/sh -c 'for s in $(loginctl list-sessions --no-legend | cut -c1-12); do [ "$(loginctl show-session $s -p TTY --value)" = tty8 ] && loginctl terminate-session $s; done; true'
+ExecStopPost=+/bin/sh -c 'rm -f /run/nano-gnome42-active; [ "$(systemctl is-system-running)" = stopping ] || systemctl start --no-block gdm'
+Restart=no
+
+[Install]
+WantedBy=graphical.target

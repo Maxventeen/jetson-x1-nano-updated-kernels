@@ -1,0 +1,39 @@
+From: Nano port
+Subject: conftest: detect register_syscore() (struct syscore, ops take void *data)
+
+--- a/nvidia-oot/scripts/conftest/Makefile
++++ b/nvidia-oot/scripts/conftest/Makefile
+@@ -137,6 +137,7 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += ethtool_ops_get_set_rxfh_has_rxfh_param_args
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += fd_empty
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += fd_file
++NV_CONFTEST_FUNCTION_COMPILE_TESTS += register_syscore
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += folio_entire_mapcount
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += fop_unsigned_offset
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += genpd_xlate_t_has_const_of_phandle_args
+--- a/nvidia-oot/scripts/conftest/conftest.sh
++++ b/nvidia-oot/scripts/conftest/conftest.sh
+@@ -7435,6 +7435,23 @@
+             compile_check_conftest "$CODE" "NV_FD_EMPTY_PRESENT" "" "functions"
+         ;;
+ 
++        register_syscore)
++            #
++            # Determine if register_syscore() is present. It replaced
++            # register_syscore_ops(), and the syscore_ops callbacks gained a
++            # 'void *data' argument ("syscore: Pass context data to callbacks").
++            # Present in Linux v6.12.119 stable (backported).
++            #
++            CODE="
++            #include <linux/syscore_ops.h>
++            void conftest(void)
++            {
++                register_syscore();
++            }"
++
++            compile_check_conftest "$CODE" "NV_REGISTER_SYSCORE_PRESENT" "" "functions"
++        ;;
++
+         fd_file)
+             #
+             # Determine if macro fd_file() is present.

@@ -1,0 +1,63 @@
+#!/bin/sh
+# GNOME Shell 42 (Ubuntu 22.04 userspace in /opt/jammy) as a native Wayland session, rendering with
+# NVIDIA's GLES on nvgpu and scanning out through tegra-drm (NVIDIA GBM + gbm-modifier-shim).
+# Runs AS THE USER, inside a logind session on a VT (nano-gnome42.service). The 18.04 system keeps
+# its own libraries: the 22.04 tree is entered with jammy's bubblewrap (an unprivileged user
+# namespace), started through jammy's own dynamic loader.
+#  - same PID namespace, /proc, /run, /dev and /sys as the host: logind recognises the session
+#    (TakeControl/TakeDevice for DRM and input), and the system bus is the host's;
+#  - a private session bus (dbus-run-session), so 22.04 services never activate 18.04 binaries;
+#  - the host's users, groups, home, hostname and time zone.
+# Screen buffers are LINEAR (NANO_GBM_SHIM_LINEAR=1, the default): with compressible GPU mappings
+# off (nvgpu gm20b_compressible_maps=0, against the compression corruption) NVIDIA's EGL cannot
+# create window surfaces on block-linear scanout buffers.
+# Mainline (*-nano) only, with nvgpu loaded.
+#   nano-gnome42                 start the session (nano-gnome42.service does this)
+#   nano-gnome42 --run CMD ...   run one 22.04 program in the same sandbox, e.g. from SSH with
+#                                WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$UID to
+#                                show it in the running GNOME 42 session
+set -eu
+if [ "${1:-}" = --run ]; then shift; RUN=1; else RUN=0; fi
+J=/opt/jammy
+case "$(uname -r)" in *-nano) ;; *) echo "nano-gnome42: needs the mainline (*-nano) kernel" >&2; exit 1 ;; esac
+[ -e /dev/nvgpu/igpu0/ctrl ] || { echo "nano-gnome42: nvgpu is not loaded" >&2; exit 1; }
+[ -x $J/usr/bin/gnome-shell ] || { echo "nano-gnome42: GNOME is not installed in $J" >&2; exit 1; }
+
+LD=$J/lib/ld-linux-aarch64.so.1
+LIBS=$J/lib/aarch64-linux-gnu:$J/usr/lib/aarch64-linux-gnu
+SHIM=/opt/nano-gpu/libgbm-modifier-shim.so     # path inside the 22.04 tree
+
+# Bind a host file over the 22.04 one, unless the 22.04 path is a symlink (bwrap cannot create it).
+ro() { [ -e "$1" ] && [ ! -L "$J$1" ] && printf -- '--ro-bind %s %s ' "$1" "$1"; return 0; }
+TZ=$(cat /etc/timezone 2>/dev/null || echo UTC)
+
+# GNOME 42 keeps its settings apart from the 18.04 desktop's (GNOME 3.28 shares ~/.config):
+# dconf, monitors.xml, keyrings and extensions would otherwise be migrated back and forth.
+G=$HOME/.local/gnome42-nano
+mkdir -p "$G/config" "$G/cache" "$G/share"
+
+[ $RUN = 1 ] || set -- /usr/bin/dbus-run-session -- /usr/bin/gnome-session --builtin --session=ubuntu "$@"
+
+# shellcheck disable=SC2046
+exec "$LD" --library-path "$LIBS" $J/usr/bin/bwrap \
+    --bind $J / \
+    --dev-bind /dev /dev --bind /proc /proc --bind /sys /sys \
+    --bind /run /run --bind /tmp /tmp --bind /home /home --bind /var/tmp /var/tmp \
+    $(ro /etc/passwd) $(ro /etc/group) $(ro /etc/hostname) $(ro /etc/hosts) \
+    $(ro /etc/timezone) $(ro /etc/machine-id) $(ro /etc/resolv.conf) --setenv TZ "$TZ" \
+    $(ro /var/lib/dbus/machine-id) \
+    --ro-bind $J/opt/nano-gpu/bin/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1 \
+    --setenv XDG_SESSION_TYPE wayland \
+    --setenv XDG_CURRENT_DESKTOP ubuntu:GNOME \
+    --setenv XDG_SESSION_DESKTOP ubuntu \
+    --setenv GNOME_SHELL_SESSION_MODE ubuntu \
+    --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+    --setenv __GLX_VENDOR_LIBRARY_NAME nvidia \
+    --setenv LD_PRELOAD "$SHIM" \
+    --setenv NANO_GBM_SHIM_LINEAR "${NANO_GBM_SHIM_LINEAR:-1}" --setenv NANO_GBM_SHIM_DEBUG "${NANO_GBM_SHIM_DEBUG:-0}" \
+    --setenv XDG_CONFIG_HOME "$G/config" --setenv XDG_CACHE_HOME "$G/cache" \
+    --setenv XDG_DATA_HOME "$G/share" \
+    --setenv XDG_DATA_DIRS "$G/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share" \
+    --setenv PATH /opt/nano-gpu/bin:/usr/local/bin:/usr/bin:/bin \
+    --unsetenv LD_LIBRARY_PATH \
+    -- "$@"

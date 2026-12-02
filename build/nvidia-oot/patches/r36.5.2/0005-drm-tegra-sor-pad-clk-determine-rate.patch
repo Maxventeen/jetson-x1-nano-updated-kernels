@@ -1,0 +1,24 @@
+From: Nano port
+Subject: drm/tegra: sor: add .determine_rate to the pad clock mux (required since Linux v6.5)
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/sor.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/sor.c
+@@ -6,6 +6,7 @@
+ #include <nvidia/conftest.h>
+ 
+ #include <linux/clk.h>
++#include <linux/version.h>
+ #include <linux/clk-provider.h>
+ #include <linux/debugfs.h>
+ #include <linux/io.h>
+@@ -601,6 +602,10 @@
+ }
+ 
+ static const struct clk_ops tegra_clk_sor_pad_ops = {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
++	/* Linux v6.5+: a clock with .set_parent must also provide .determine_rate */
++	.determine_rate = clk_hw_determine_rate_no_reparent,
++#endif
+ 	.set_parent = tegra_clk_sor_pad_set_parent,
+ 	.get_parent = tegra_clk_sor_pad_get_parent,
+ };

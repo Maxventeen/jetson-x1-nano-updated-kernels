@@ -1,0 +1,14 @@
+[Unit]
+Description=Choose GNOME 42 on NVIDIA GL instead of gdm for this boot (mainline kernel only)
+DefaultDependencies=no
+After=local-fs.target
+Before=gdm.service display-manager.service nano-gnome42.service
+ConditionPathExists=/etc/nano-gnome42.enable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'case "$(uname -r)" in *-nano) touch /run/nano-gnome42-active ;; esac'
+
+[Install]
+WantedBy=graphical.target

@@ -1,0 +1,45 @@
+#!/usr/bin/python3 -I
+# Host side of the polkit password bridge for the GNOME 42 session sandbox (mainline only).
+# The sandbox (unprivileged user namespace, no_new_privs) cannot run polkit's setuid
+# polkit-agent-helper-1, so password checks failed at once ("Failed to obtain authentication").
+# Its stand-in (polkit-helper-client) connects to /run/nano-polkit-helper.sock and sends the
+# identity to authenticate; this bridge (one instance per connection, socket on stdin/stdout)
+# runs the host's real helper with real uid = the caller (from SO_PEERCRED) and effective uid 0,
+# as a setuid exec would, and stays its parent (the helper refuses to run under PID 1). The
+# helper then does the PAM password conversation over the socket and reports to polkitd itself.
+import grp, os, pwd, re, socket, struct, subprocess, sys
+
+HELPER = "/usr/lib/policykit-1/polkit-agent-helper-1"
+
+def log(msg):
+    print("nano-polkit-helper: " + msg, file=sys.stderr, flush=True)
+
+conn = socket.socket(fileno=os.dup(0))
+pid, uid, gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+conn.detach()
+
+name = b""
+while len(name) <= 64:
+    c = os.read(0, 1)
+    if not c or c == b"\n":
+        break
+    name += c
+name = name.decode(errors="replace")
+if not re.fullmatch(r"[a-z_][a-z0-9_.-]*", name):
+    log("bad identity %r from uid %d" % (name, uid)); sys.exit(1)
+try:
+    pwd.getpwnam(name)
+    caller = pwd.getpwuid(uid)
+except KeyError:
+    log("unknown user %r or caller uid %d" % (name, uid)); sys.exit(1)
+log("uid %d (pid %d) authenticating as %s" % (uid, pid, name))
+
+def drop():
+    # like a setuid-root exec by the caller: caller's groups and gid, real uid caller, euid 0
+    os.setgroups(os.getgrouplist(caller.pw_name, gid))
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, 0, 0)
+
+rc = subprocess.call([HELPER, name], stdin=0, stdout=1, preexec_fn=drop)
+log("helper exited %d" % rc)
+sys.exit(rc)

@@ -1,0 +1,98 @@
+From: Nano port
+Subject: watchdog-tegra-t18x: use register_syscore() when present
+
+--- a/nvidia-oot/drivers/watchdog/watchdog-tegra-t18x.c
++++ b/nvidia-oot/drivers/watchdog/watchdog-tegra-t18x.c
+@@ -93,7 +93,17 @@
+ module_param(default_disable, bool, 0644);
+ MODULE_PARM_DESC(default_disable, "Default state of watchdog");
+ 
++#if defined(NV_REGISTER_SYSCORE_PRESENT)
++static struct syscore tegra_wdt_t18x_syscore;
++#define tegra_wdt_t18x_syscore_register()   register_syscore(&tegra_wdt_t18x_syscore)
++#define tegra_wdt_t18x_syscore_unregister() unregister_syscore(&tegra_wdt_t18x_syscore)
++#define TEGRA_WDT_T18X_SYSCORE_ARG          void *data
++#else
+ static struct syscore_ops tegra_wdt_t18x_syscore_ops;
++#define tegra_wdt_t18x_syscore_register()   register_syscore_ops(&tegra_wdt_t18x_syscore_ops)
++#define tegra_wdt_t18x_syscore_unregister() unregister_syscore_ops(&tegra_wdt_t18x_syscore_ops)
++#define TEGRA_WDT_T18X_SYSCORE_ARG          void
++#endif
+ 
+ static struct tegra_wdt_t18x *to_tegra_wdt_t18x(struct watchdog_device *wdt)
+ {
+@@ -691,7 +701,7 @@
+ 	tegra_wdt_t18x_debugfs_init(twdt_t18x);
+ 
+ 	if (twdt_t18x->extended_suspend)
+-		register_syscore_ops(&tegra_wdt_t18x_syscore_ops);
++		tegra_wdt_t18x_syscore_register();
+ 
+ 	ret = devm_watchdog_register_device(&pdev->dev, &twdt_t18x->wdt);
+ 	if (ret) {
+@@ -707,7 +717,7 @@
+ 	__tegra_wdt_t18x_disable(twdt_t18x);
+ 
+ 	if (twdt_t18x->extended_suspend)
+-		unregister_syscore_ops(&tegra_wdt_t18x_syscore_ops);
++		tegra_wdt_t18x_syscore_unregister();
+ 
+ 	debugfs_remove_recursive(twdt_t18x->root);
+ 
+@@ -738,7 +748,7 @@
+ 	__tegra_wdt_t18x_disable(twdt_t18x);
+ 
+ 	if (twdt_t18x->extended_suspend)
+-		unregister_syscore_ops(&tegra_wdt_t18x_syscore_ops);
++		tegra_wdt_t18x_syscore_unregister();
+ 
+ 	debugfs_remove_recursive(twdt_t18x->root);
+ 
+@@ -775,7 +785,7 @@
+ 	return 0;
+ }
+ 
+-static int tegra_wdt_t18x_syscore_suspend(void)
++static int tegra_wdt_t18x_syscore_suspend(TEGRA_WDT_T18X_SYSCORE_ARG)
+ {
+ 	if (t18x_wdt && t18x_wdt->extended_suspend)
+ 		__tegra_wdt_t18x_disable(t18x_wdt);
+@@ -783,24 +793,35 @@
+ 	return 0;
+ }
+ 
+-static void tegra_wdt_t18x_syscore_resume(void)
++static void tegra_wdt_t18x_syscore_resume(TEGRA_WDT_T18X_SYSCORE_ARG)
+ {
+ 	if (t18x_wdt && t18x_wdt->extended_suspend)
+ 		__tegra_wdt_t18x_enable(t18x_wdt);
+ }
+ #else
+-static int tegra_wdt_t18x_syscore_suspend(void)
++static int tegra_wdt_t18x_syscore_suspend(TEGRA_WDT_T18X_SYSCORE_ARG)
+ {
+ 	return 0;
+ }
+ 
+-static void tegra_wdt_t18x_syscore_resume(void) { }
++static void tegra_wdt_t18x_syscore_resume(TEGRA_WDT_T18X_SYSCORE_ARG) { }
+ #endif
+ 
++#if defined(NV_REGISTER_SYSCORE_PRESENT)
++static const struct syscore_ops tegra_wdt_t18x_syscore_ops = {
++	.suspend =	tegra_wdt_t18x_syscore_suspend,
++	.resume =	tegra_wdt_t18x_syscore_resume,
++};
++
++static struct syscore tegra_wdt_t18x_syscore = {
++	.ops = &tegra_wdt_t18x_syscore_ops,
++};
++#else
+ static struct syscore_ops tegra_wdt_t18x_syscore_ops = {
+ 	.suspend =	tegra_wdt_t18x_syscore_suspend,
+ 	.resume =	tegra_wdt_t18x_syscore_resume,
+ };
++#endif
+ 
+ static const struct dev_pm_ops tegra_wdt_t18x_pm_ops = {
+ 	SET_SYSTEM_SLEEP_PM_OPS(tegra_wdt_t18x_suspend, tegra_wdt_t18x_resume)

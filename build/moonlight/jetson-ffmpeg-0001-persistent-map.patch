@@ -1,0 +1,75 @@
+From: Nano port
+Subject: [PATCH] nvmpi decoder: keep frame-pool buffers CPU-mapped
+
+Map each pitch-linear frame-pool buffer once at allocation instead of per
+frame and plane. The per-frame mmap made every page of every decoded frame
+fault (about 760 faults per 1080p frame on the Jetson Nano), costing about
+22 ms of kernel time per frame and capping h264_nvmpi at ~30 fps at 1080p.
+Per frame only NvBufSurfaceSyncForCpu remains.
+
+diff --git a/include/NVMPI_frameBuf.hpp b/include/NVMPI_frameBuf.hpp
+index 3d4b9a0..8636a39 100644
+--- a/include/NVMPI_frameBuf.hpp
++++ b/include/NVMPI_frameBuf.hpp
+@@ -5,6 +5,8 @@ struct NVMPI_frameBuf
+ {
+ #ifdef WITH_NVUTILS
+ 	NvBufSurface *dst_dma_surface = NULL;
++	/* CPU mapping kept for the buffer's lifetime (all planes), see alloc() */
++	bool mapped = false;
+ #endif
+ 	int dst_dma_fd = -1;
+ 	unsigned long long timestamp = 0;
+diff --git a/src/NVMPI_frameBuf.cpp b/src/NVMPI_frameBuf.cpp
+index ddef06e..f801f6d 100644
+--- a/src/NVMPI_frameBuf.cpp
++++ b/src/NVMPI_frameBuf.cpp
+@@ -20,6 +20,13 @@ bool NVMPI_frameBuf::alloc(NvBufferCreateParams& input_params)
+ 		dst_dma_fd = -1;
+ 		return false;
+ 	}
++	/*
++	 * Map once for the buffer's lifetime instead of per frame: a fresh mmap per frame
++	 * and plane means a page fault for every page of every frame (about 760 per 1080p
++	 * frame on the Jetson Nano, ~22 ms of kernel time). Per frame, only the cache sync
++	 * remains (copyNvBufToFrame).
++	 */
++	mapped = NvBufSurfaceMap(dst_dma_surface, 0, -1, NVBUF_MAP_READ) == 0;
+ #else
+ 	ret = NvBufferCreateEx(&dst_dma_fd, &input_params);
+ 	if(ret<0)
+@@ -37,6 +44,11 @@ bool NVMPI_frameBuf::destroy()
+ 	int ret = 0;
+ 	if(dst_dma_fd >= 0)
+ 	{
++#ifdef WITH_NVUTILS
++		if(mapped)
++			NvBufSurfaceUnMap(dst_dma_surface, 0, -1);
++		mapped = false;
++#endif
+ 		ret = NvBufferDestroy(dst_dma_fd);
+ 		if(ret<0)
+ 		{
+diff --git a/src/nvmpi_dec.cpp b/src/nvmpi_dec.cpp
+index a3b0366..ac06e4e 100644
+--- a/src/nvmpi_dec.cpp
++++ b/src/nvmpi_dec.cpp
+@@ -674,7 +674,7 @@ int copyNvBufToFrame(nvmpictx* ctx, NVMPI_frameBuf *nvmpiBuf, nvFrame* frame)
+ 	{
+ #ifdef WITH_NVUTILS
+ 		NvBufSurface *nvbuf_surf = nvmpiBuf->dst_dma_surface;
+-		ret = NvBufSurfaceMap(nvbuf_surf, 0, plane, NVBUF_MAP_READ_WRITE);
++		ret = nvmpiBuf->mapped ? 0 : NvBufSurfaceMap(nvbuf_surf, 0, plane, NVBUF_MAP_READ_WRITE);
+ 		NvBufSurfaceSyncForCpu (nvbuf_surf, 0, plane);
+ 		dataSrc = (char *)nvbuf_surf->surfaceList[0].mappedAddr.addr[plane];
+ #else
+@@ -703,7 +703,8 @@ int copyNvBufToFrame(nvmpictx* ctx, NVMPI_frameBuf *nvmpiBuf, nvFrame* frame)
+ 		}
+ 		
+ #ifdef WITH_NVUTILS
+-		NvBufSurfaceUnMap(nvbuf_surf, 0, plane);
++		if(!nvmpiBuf->mapped)
++			NvBufSurfaceUnMap(nvbuf_surf, 0, plane);
+ #else
+ 		NvBufferMemUnMap(dmabuf_fd, plane, &psrc_data);
+ #endif

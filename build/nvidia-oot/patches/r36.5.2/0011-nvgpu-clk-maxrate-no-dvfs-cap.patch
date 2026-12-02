@@ -1,0 +1,52 @@
+From: Nano port
+Subject: nvgpu: clk: max rate without DVFS or clock arbiter; cap GM20B at its fixed voltage
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/clk.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/clk.c
+@@ -41,6 +41,16 @@
+ 
+ #define HZ_TO_MHZ(x) ((x) / 1000000)
+ 
++#if !defined(CONFIG_TEGRA_DVFS)
++/*
++ * Mainline T210 (see platform_gk20a_tegra.c): the GPU rail is fixed at the
++ * GM20B boot voltage (1.0 V) with no voltage scaling, so the GPC clock must
++ * stay in the range that voltage supports. Cap it conservatively (stock L4T
++ * idles at 76.8 MHz / 0.82 V; nvgpu's own initial GPCPLL is 435.2 MHz).
++ */
++#define GM20B_MAINLINE_GPCCLK_MAX_HZ	460800000UL
++#endif
++
+ static unsigned long nvgpu_linux_clk_get_rate(struct gk20a *g, u32 api_domain)
+ {
+ 	struct gk20a_platform *platform = gk20a_get_platform(dev_from_gk20a(g));
+@@ -74,6 +84,9 @@
+ 
+ 	switch (api_domain) {
+ 	case CTRL_CLK_DOMAIN_GPCCLK:
++#if !defined(CONFIG_TEGRA_DVFS)
++		rate = min(rate, GM20B_MAINLINE_GPCCLK_MAX_HZ);
++#endif
+ 		if (g->clk.tegra_clk)
+ 			ret = clk_set_rate(g->clk.tegra_clk, rate);
+ 		else
+@@ -158,8 +171,18 @@
+ #else
+ 		ret = 0;
+ #endif
++#if !defined(CONFIG_TEGRA_DVFS)
++		/*
++		 * No DVFS and, on GM20B, no clock arbiter either (its
++		 * get_arbiter_clk_range op is NULL): the maximum is the
++		 * fixed-voltage cap. Not clk_round_rate(gpcclk): its
++		 * round_rate op (gm20b_round_rate) clamps to this function.
++		 */
++		if (ret == 0)
++			ret = (int)GM20B_MAINLINE_GPCCLK_MAX_HZ;
++#endif
+ 		/* If dvfs not supported */
+-		if (ret == 0) {
++		if (ret == 0 && g->ops.clk_arb.get_arbiter_clk_range != NULL) {
+ 			int err = nvgpu_clk_arb_get_arbiter_clk_range(g,
+ 					NVGPU_CLK_DOMAIN_GPCCLK,
+ 					&min_mhz, &max_mhz);

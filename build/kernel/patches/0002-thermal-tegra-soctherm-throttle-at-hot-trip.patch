@@ -1,0 +1,36 @@
+From: Nano port
+Subject: [PATCH] thermal/drivers/tegra: soctherm: throttle at the hot trip, not the shutdown temperature
+
+tegra_soctherm_set_hwtrips() looks up the zone's "hot" trip bound to a
+throttle cooling device, then programs the hardware throttle with
+`temperature`, which still holds the THERMTRIP (shutdown) temperature. The
+hot trip's own temperature is never used, so the heavy throttle can only
+engage at the shutdown point ("throttrip: will throttle when cpu reaches
+102500 mC") and never protects anything.
+
+On the Jetson Nano, whose board DT adds a 96.5 C critical trip, a sustained
+4-core load ran unthrottled until the thermal core powered the board off.
+Program the hot trip's temperature, as before the get_hot_trip() rework.
+
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index 5a163c0be..af0ad6b06 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -770,7 +770,7 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 		else
+ 			continue;
+ 
+-		ret = throttrip_program(dev, sg, stc, temperature);
++		ret = throttrip_program(dev, sg, stc, hot_trip->temperature);
+ 		if (ret) {
+ 			dev_err(dev, "throttrip: %s: error during enable\n",
+ 				sg->name);
+@@ -779,7 +779,7 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 
+ 		dev_info(dev,
+ 			 "throttrip: will throttle when %s reaches %d mC\n",
+-			 sg->name, temperature);
++			 sg->name, hot_trip->temperature);
+ 		break;
+ 	}
+ 

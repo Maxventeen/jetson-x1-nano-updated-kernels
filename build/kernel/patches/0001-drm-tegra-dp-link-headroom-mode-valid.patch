@@ -1,0 +1,89 @@
+From: Nano port
+Subject: [PATCH] drm/tegra: dp: choose links with headroom; sor: filter DP modes by the sink's link
+
+drm_dp_link_choose() accepted a link whose capacity exactly equals the mode's
+bandwidth, but tegra_sor_compute_config() requires input < output and fails such
+a link with -ERANGE. 1280x1024@60 (108 MHz x 24 bpp = 2592000 kbps) on 2 lanes of
+RBR (2592000 kbps) hits this exactly: the output stays dark. Require strictly more
+capacity, and make the SOR's mode_valid() reject DP modes that no supported link
+configuration (sink lanes, up to HBR2) can carry, probing the sink's limits when
+the modes are read.
+
+diff --git a/drivers/gpu/drm/tegra/dp.c b/drivers/gpu/drm/tegra/dp.c
+index 08fbd8f15..3888edb0b 100644
+--- a/drivers/gpu/drm/tegra/dp.c
++++ b/drivers/gpu/drm/tegra/dp.c
+@@ -411,7 +411,13 @@ int drm_dp_link_choose(struct drm_dp_link *link,
+ 			 */
+ 			capacity = lanes[i] * (rates[j] * 10) * 8 / 10;
+ 
+-			if (capacity >= requirement) {
++			/*
++			 * Strictly greater: the stream must be slower than the
++			 * link. tegra_sor_compute_config() rejects a link at
++			 * exactly 100% (input >= output: -ERANGE), e.g.
++			 * 1280x1024@60 (108 MHz * 24 bpp) on 2 lanes of RBR.
++			 */
++			if (capacity > requirement) {
+ 				DRM_DEBUG_KMS("using %u lanes at %u kHz (%lu/%lu kbps)\n",
+ 					      lanes[i], rates[j], requirement,
+ 					      capacity);
+diff --git a/drivers/gpu/drm/tegra/sor.c b/drivers/gpu/drm/tegra/sor.c
+index c2a57f850..345cf635e 100644
+--- a/drivers/gpu/drm/tegra/sor.c
++++ b/drivers/gpu/drm/tegra/sor.c
+@@ -1776,9 +1776,27 @@ static int tegra_sor_connector_get_modes(struct drm_connector *connector)
+ 	struct tegra_sor *sor = to_sor(output);
+ 	int err;
+ 
+-	if (sor->aux)
++	if (sor->aux) {
+ 		drm_dp_aux_enable(sor->aux);
+ 
++		/*
++		 * Learn the sink's link limits now, so that mode_valid() can
++		 * reject modes no link configuration can carry. Without this,
++		 * the preferred mode may be one tegra_sor_compute_config()
++		 * then refuses, and the output stays dark.
++		 */
++		err = drm_dp_link_probe(sor->aux, &sor->link);
++		if (err < 0) {
++			dev_err(sor->dev, "failed to probe DP link: %d\n", err);
++			sor->link.max_lanes = 0;
++			sor->link.max_rate = 0;
++		} else {
++			tegra_sor_filter_rates(sor);
++			dev_info(sor->dev, "DP sink: up to %u lanes at %u kHz\n",
++				 sor->link.max_lanes, sor->link.max_rate);
++		}
++	}
++
+ 	err = tegra_output_connector_get_modes(connector);
+ 
+ 	if (sor->aux)
+@@ -1791,7 +1809,24 @@ static enum drm_mode_status
+ tegra_sor_connector_mode_valid(struct drm_connector *connector,
+ 			       struct drm_display_mode *mode)
+ {
+-	return MODE_OK;
++	struct tegra_output *output = connector_to_output(connector);
++	struct tegra_sor *sor = to_sor(output);
++	const struct drm_dp_link *link = &sor->link;
++	unsigned int bpc = connector->display_info.bpc ?: 8;
++	unsigned long requirement, capacity, rate;
++
++	/* Not DisplayPort, or the sink's limits are not known yet */
++	if (!sor->aux || !link->max_lanes || !link->max_rate)
++		return MODE_OK;
++
++	/* Tegra's SOR supports RBR, HBR and HBR2 (tegra_sor_filter_rates()) */
++	rate = min_t(unsigned long, link->max_rate, 540000);
++
++	/* same arithmetic as drm_dp_link_choose(), with the same strict test */
++	requirement = mode->clock * bpc * 3;
++	capacity = link->max_lanes * (rate * 10) * 8 / 10;
++
++	return capacity > requirement ? MODE_OK : MODE_CLOCK_HIGH;
+ }
+ 
+ static const struct drm_connector_helper_funcs tegra_sor_connector_helper_funcs = {

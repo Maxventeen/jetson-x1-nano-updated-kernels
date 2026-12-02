@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-2.0
+// Base DTB for the Nano port: mainline's p3450 board DTS plus (1) labels for nodes that
+// mainline leaves unlabelled, so that dt-overlays/*.dtso can reference them (an overlay cannot
+// reference a base node by path), and (2) property deletions, which overlays cannot express.
+// Re-declaring a node merges into it. Built by scripts/04-package.sh with symbols (-@).
+#include "nvidia/tegra210-p3450-0000.dts"
+#include <dt-bindings/clock/tegra210-car.h>
+#include <dt-bindings/memory/tegra210-mc.h>
+
+/ {
+	nano_host1x: host1x@50000000 { };
+
+	/*
+	 * RAM frequency scaling. NVIDIA's cboot writes the EMC timing
+	 * tables to these addresses on every boot (stock L4T 32.7.6 reserves the
+	 * same two regions), but L4T U-Boot does not copy them into our DTB.
+	 * Reserving them keeps the kernel off that RAM, and the mainline
+	 * tegra210-emc driver attaches to them by name.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		nano_emc_nominal: emc-table@83400000 {
+			compatible = "nvidia,tegra210-emc-table";
+			reg = <0x0 0x83400000 0x0 0x10000>;
+		};
+
+		nano_emc_derated: emc-table@83410000 {
+			compatible = "nvidia,tegra210-emc-table";
+			reg = <0x0 0x83410000 0x0 0x10000>;
+		};
+	};
+
+	external-memory-controller@7001b000 {
+		memory-region = <&nano_emc_nominal>, <&nano_emc_derated>;
+		memory-region-names = "nominal", "derated";
+	};
+
+	gpu@57000000 {
+		/*
+		 * keep the GM20B off the SMMU. nvgpu treats the GPU as
+		 * IOMMU-able whenever it has a domain, yet its GM20B ACR/falcon
+		 * paths DMA by physical address; with mainline tegra-smmu
+		 * translating the whole GPU swgroup those accesses fault
+		 * ("gpusrd: ... SMMU translation error"). Without iommus the GPU
+		 * uses physical addresses throughout (34-bit DMA mask: all 4 GB).
+		 */
+		/delete-property/ iommus;
+	};
+};
+
+/*
+ * the video engines (NVDEC, NVENC, NVJPG), driven by NVIDIA's OOT tegra-drm.
+ * Mainline describes them as disabled stubs and has no PMC domains for their partitions.
+ * As in stock L4T 32.7.6, each partition is a subdomain of VE (pd_venc). Powergate nodes
+ * carry the memory-client (MC) reset, which flushes and releases the engine's memory
+ * client around power transitions.
+ */
+&{/pmc@7000e400/powergates} {
+	nano_pd_nvdec: nvdec {
+		/*
+		 * Clock and reset as in mainline 6.19's tegra210.dtsi, no parent domain.
+		 * NVDEC needs the NVJPG partition powered (stock 4.9, powergate-t21x.c,
+		 * tegra210_pg_nvdec_unpowergate), but making this a subdomain of NVJPG
+		 * stopped mainline from booting (2026-12-01). The OOT nvdec driver links
+		 * itself to NVJPG instead (OOT patch 0023, a runtime-PM device link).
+		 */
+		clocks = <&tegra_car TEGRA210_CLK_NVDEC>;
+		resets = <&tegra_car 194>;
+		#power-domain-cells = <0>;
+	};
+
+	nano_pd_nvjpg: nvjpg {
+		clocks = <&tegra_car TEGRA210_CLK_NVJPG>;
+		resets = <&mc TEGRA210_MC_RESET_NVJPG>, <&tegra_car 195>;
+		power-domains = <&pd_venc>;
+		#power-domain-cells = <0>;
+	};
+
+	nano_pd_mpe: mpe {			/* NVENC (MSENC) partition */
+		clocks = <&tegra_car TEGRA210_CLK_NVENC>;
+		resets = <&mc TEGRA210_MC_RESET_NVENC>, <&tegra_car 219>;
+		power-domains = <&pd_venc>;
+		#power-domain-cells = <0>;
+	};
+};
+
+&{/host1x@50000000/nvdec@54480000} {
+	clocks = <&tegra_car TEGRA210_CLK_NVDEC>, <&tegra_car TEGRA210_CLK_FUSE>,
+		 <&tegra_car TEGRA210_CLK_KFUSE>;
+	clock-names = "nvdec", "fuse", "kfuse";
+	resets = <&tegra_car 194>;
+	reset-names = "nvdec";
+	power-domains = <&nano_pd_nvdec>;
+	iommus = <&mc TEGRA_SWGROUP_NVDEC>;
+	status = "okay";	/* 2026-12-01: retry with the mainline power domain */
+};
+
+&{/host1x@50000000/nvenc@544c0000} {
+	clocks = <&tegra_car TEGRA210_CLK_NVENC>;
+	clock-names = "nvenc";
+	resets = <&tegra_car 219>;
+	reset-names = "nvenc";
+	power-domains = <&nano_pd_mpe>;
+	iommus = <&mc TEGRA_SWGROUP_NVENC>;
+	status = "disabled";	/* untested; enable together with NVDEC once that works */
+};
+
+/*
+ * VIC: run from pll_p (408 MHz, like NVDEC and NVJPG). Nothing picks a parent for vic03 on
+ * mainline, so it stayed on clk_m (19.2 MHz) and its devfreq table had that one rate. Every
+ * NvBufSurfTransform (e.g. FFmpeg's nvmpi decoder converting each decoded frame) then
+ * crawled: h264_nvmpi topped out at 60 fps at 720p and 30 fps at 1080p (2026-12-01).
+ */
+&{/host1x@50000000/vic@54340000} {
+	assigned-clocks = <&tegra_car TEGRA210_CLK_VIC03>;
+	assigned-clock-parents = <&tegra_car TEGRA210_CLK_PLL_P>;
+	assigned-clock-rates = <408000000>;
+};
+
+&{/host1x@50000000/nvjpg@54380000} {
+	clocks = <&tegra_car TEGRA210_CLK_NVJPG>;
+	clock-names = "nvjpg";
+	resets = <&tegra_car 195>;
+	reset-names = "nvjpg";
+	power-domains = <&nano_pd_nvjpg>;
+	iommus = <&mc TEGRA_SWGROUP_NVJPG>;
+	status = "okay";
+};
+
+/*
+ * thermal protection. The p3450 board DTS adds a 96.5 C *critical* CPU trip
+ * (orderly power-off), but tegra210.dtsi's soctherm hardware throttle trips sit above
+ * it (CPU 98.5 C, GPU 100 C), so nothing slowed the chip before the power-off: a
+ * sustained 4-core load shut the board down. Throttle well below the critical trips
+ * (needs kernel patch 0002, which makes soctherm program the hot trip's temperature
+ * at all). The hardware THERMTRIP shutdown stays at 102.5 / 103 C as the last resort.
+ */
+&cpu_throttle_trip {
+	temperature = <90000>;
+};
+
+&gpu_throttle_trip {
+	temperature = <92000>;
+};
+
+/* Mainline's lowest fan step is 64/255, which many 5 V fans do not start at. */
+&fan {
+	cooling-levels = <0 128 192 255>;
+};

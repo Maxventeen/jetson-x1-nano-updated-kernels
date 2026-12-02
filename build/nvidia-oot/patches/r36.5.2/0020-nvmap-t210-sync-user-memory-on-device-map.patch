@@ -1,0 +1,70 @@
+From: Nano port
+Subject: nvmap: on Tegra210, clean user-memory and cacheable handles when a device maps them
+
+nvmap_dmabuf_map_dma_buf() maps with DMA_ATTR_SKIP_CPU_SYNC and reuses stashed
+sg tables, so a device map never cleans the CPU cache. On coherent Orin that
+is fine. Tegra210 is not coherent, and r36 userspace does not clean memory it
+did not write itself: a Wayland compositor's NVIDIA GL wraps a client's wl_shm
+pages (NVMAP_IOC_FROM_VA) for a zero-copy texture upload while the client's
+writes are still dirty in the cache. GNOME 42 then showed garbage blocks in
+GTK windows (gnome-control-center) even after write-combining nvmap's own
+allocations (0019).
+
+On Tegra210, write back and invalidate from_va and CPU-cacheable handles on
+every device map (fresh or stashed), after the maps lock is dropped.
+
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_dmabuf.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_dmabuf.c
+@@ -153,12 +153,34 @@
+ 	return sgt;
+ }
+ 
++/*
++ * Tegra210 (Jetson Nano port): the engines are not IO-coherent, and the map below
++ * skips CPU cache sync (DMA_ATTR_SKIP_CPU_SYNC) and reuses stashed mappings. r36
++ * userspace, built for coherent Orin, does not clean memory it did not write itself:
++ * a compositor's GL wraps a client's wl_shm pages (alloc_from_va) for a zero-copy
++ * upload, and the client's CPU writes are still in the cache, so the GPU copies
++ * stale memory (garbage blocks in GTK windows under GNOME 42). Write back and
++ * invalidate user-memory and CPU-cacheable handles on every device map.
++ */
++static void nvmap_dmabuf_sync_for_device(struct nvmap_handle *h)
++{
++	u32 cache = h->flags & NVMAP_HANDLE_CACHE_FLAG;
++
++	if (!of_machine_is_compatible("nvidia,tegra210") || !h->heap_pgalloc)
++		return;
++	if (!h->from_va && cache != NVMAP_HANDLE_CACHEABLE &&
++	    cache != NVMAP_HANDLE_INNER_CACHEABLE)
++		return;
++	__nvmap_do_cache_maint(NULL, h, 0, h->size, NVMAP_CACHE_OP_WB_INV, false);
++}
++
+ static struct sg_table *nvmap_dmabuf_map_dma_buf(struct dma_buf_attachment *attach,
+ 						  enum dma_data_direction dir)
+ {
+ 	struct nvmap_handle_info *info = attach->dmabuf->priv;
+ 	int ents = 0;
+ 	struct sg_table *sgt = NULL;
++	bool sync_for_device = false;
+ #ifdef NVMAP_CONFIG_DEBUG_MAPS
+ 	char *device_name = NULL;
+ 	u32 heap_type;
+@@ -214,6 +236,8 @@
+ 
+ cache_hit:
+ 	attach->priv = sgt;
++	/* see nvmap_dmabuf_sync_for_device() below the function */
++	sync_for_device = true;
+ 
+ #ifdef NVMAP_CONFIG_DEBUG_MAPS
+ 	/* Insert device name into the carveout's device name rb tree */
+@@ -226,6 +250,8 @@
+ 	}
+ #endif /* NVMAP_CONFIG_DEBUG_MAPS */
+ 	mutex_unlock(&info->maps_lock);
++	if (sync_for_device)
++		nvmap_dmabuf_sync_for_device(info->handle);
+ 	return sgt;
+ 
+ err_map:

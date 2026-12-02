@@ -1,0 +1,258 @@
+From: Nano port
+Subject: nvgpu: gm20b: power and clock Tegra210 on mainline kernels (no downstream DVFS/clkdev)
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
+@@ -70,6 +70,10 @@
+ #include "os_linux.h"
+ 
+ #include <soc/tegra/pmc.h>
++#if !defined(CONFIG_TEGRA_DVFS)
++#include <linux/clk-provider.h>
++#include <linux/regulator/consumer.h>
++#endif
+ 
+ #define TEGRA_GK20A_BW_PER_FREQ 32
+ #define TEGRA_GM20B_BW_PER_FREQ 64
+@@ -512,6 +516,143 @@
+ }
+ #endif
+ 
++#if !defined(CONFIG_TEGRA_DVFS)
++/*
++ * Mainline kernels (no downstream DVFS rail API, PMC GPU clamp helpers, MC
++ * flush or GPU clkdev names): power GM20B the way mainline nouveau does in
++ * nvkm_device_tegra_power_up(). The vdd regulator and the "gpu" (clock gate,
++ * downstream "gpu_gate"), "ref" and "pwr" clocks come from the DT node; the
++ * clamp is released through the PMC powergate API.
++ *
++ * The rail is set to the GM20B boot voltage (BOOT_GPU_UV_B1 in clk_gm20b.c).
++ * There is no voltage scaling: railgating is disabled and the GPC clock must
++ * stay in the range that is safe at this voltage.
++ */
++#define GM20B_MAINLINE_VDD_UV	1000000
++
++static struct {
++	struct regulator *vdd;
++	bool powered;
++} gm20b_mainline;
++
++static bool gm20b_mainline_is_railgated(struct device *dev)
++{
++	return !gm20b_mainline.powered;
++}
++
++static int gm20b_mainline_unrailgate(struct device *dev)
++{
++	struct gk20a_platform *platform = dev_get_drvdata(dev);
++	struct gk20a *g = platform->g;
++	int ret;
++
++	if (gm20b_mainline.powered)
++		return 0;
++
++	if (!gm20b_mainline.vdd) {
++		struct regulator *vdd = devm_regulator_get(dev, "vdd");
++
++		if (IS_ERR(vdd)) {
++			nvgpu_err(g, "no vdd regulator: %ld", PTR_ERR(vdd));
++			return PTR_ERR(vdd);
++		}
++		gm20b_mainline.vdd = vdd;
++	}
++	if (!platform->clk_reset) {
++		struct clk *gate = clk_get(dev, "gpu");
++
++		if (IS_ERR(gate)) {
++			nvgpu_err(g, "no \"gpu\" clock: %ld", PTR_ERR(gate));
++			return PTR_ERR(gate);
++		}
++		platform->clk_reset = gate;
++	}
++	if (!platform->clk[0] || !platform->clk[1]) {
++		nvgpu_err(g, "\"ref\"/\"pwr\" clocks missing");
++		return -ENODEV;
++	}
++
++	ret = regulator_set_voltage(gm20b_mainline.vdd, GM20B_MAINLINE_VDD_UV,
++				    GM20B_MAINLINE_VDD_UV);
++	if (ret) {
++		nvgpu_err(g, "cannot set vdd to %d uV: %d",
++			  GM20B_MAINLINE_VDD_UV, ret);
++		return ret;
++	}
++	ret = regulator_enable(gm20b_mainline.vdd);
++	if (ret) {
++		nvgpu_err(g, "cannot enable vdd: %d", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(platform->clk_reset);
++	if (ret)
++		goto err_gate;
++	ret = clk_prepare_enable(platform->clk[0]);
++	if (ret)
++		goto err_ref;
++	ret = clk_prepare_enable(platform->clk[1]);
++	if (ret)
++		goto err_pwr;
++	clk_set_rate(platform->clk[1], 204000000);
++	udelay(10);
++
++	platform->reset_assert(dev);
++	udelay(10);
++
++	ret = tegra_powergate_remove_clamping(TEGRA_POWERGATE_3D);
++	if (ret) {
++		nvgpu_err(g, "cannot remove GPU clamp: %d", ret);
++		goto err_clamp;
++	}
++	udelay(10);
++
++	platform->reset_deassert(dev);
++	udelay(10);
++
++	gm20b_mainline.powered = true;
++	nvgpu_info(g, "GPU powered (mainline path): vdd %d uV, ref %lu Hz, pwr %lu Hz",
++		   regulator_get_voltage(gm20b_mainline.vdd),
++		   clk_get_rate(platform->clk[0]), clk_get_rate(platform->clk[1]));
++	return 0;
++
++err_clamp:
++	clk_disable_unprepare(platform->clk[1]);
++err_pwr:
++	clk_disable_unprepare(platform->clk[0]);
++err_ref:
++	clk_disable_unprepare(platform->clk_reset);
++err_gate:
++	regulator_disable(gm20b_mainline.vdd);
++	return ret;
++}
++
++static int gm20b_mainline_railgate(struct device *dev)
++{
++	struct gk20a_platform *platform = dev_get_drvdata(dev);
++
++	if (!gm20b_mainline.powered)
++		return 0;
++
++	platform->reset_assert(dev);
++	udelay(10);
++	clk_disable_unprepare(platform->clk[1]);
++	clk_disable_unprepare(platform->clk[0]);
++	clk_disable_unprepare(platform->clk_reset);
++	udelay(10);
++	regulator_disable(gm20b_mainline.vdd);
++	gm20b_mainline.powered = false;
++	return 0;
++}
++
++/* DT clock-names used when the downstream clkdev lookups do not exist */
++static const char * const tegra_gk20a_dt_clocks[] = {
++	"ref",	/* gpu_ref */
++	"pwr",	/* pll_p_out5 */
++	NULL,	/* emc: no client on mainline */
++	NULL,	/* fuse: handled by the mainline fuse driver */
++};
++#endif /* !CONFIG_TEGRA_DVFS */
+ 
+ static struct {
+ 	char *name;
+@@ -549,6 +690,15 @@
+ 		struct clk *c;
+ 
+ 		c = clk_get_sys(devname, tegra_gk20a_clocks[i].name);
++#if !defined(CONFIG_TEGRA_DVFS)
++		if (IS_ERR(c)) {
++			if (!tegra_gk20a_dt_clocks[i]) {
++				platform->clk[i] = NULL;
++				continue;
++			}
++			c = clk_get(dev, tegra_gk20a_dt_clocks[i]);
++		}
++#endif
+ 		if (IS_ERR(c)) {
+ 			ret = PTR_ERR(c);
+ 			goto err_get_clock;
+@@ -564,7 +714,8 @@
+ err_get_clock:
+ 
+ 	while (i--)
+-		clk_put(platform->clk[i]);
++		if (platform->clk[i])
++			clk_put(platform->clk[i]);
+ 	return ret;
+ }
+ 
+@@ -821,9 +972,22 @@
+ 	struct clk *c;
+ 	int err = 0;
+ 
++#if !defined(CONFIG_TEGRA_DVFS)
++	struct gk20a_platform *platform = gk20a_get_platform(dev_from_gk20a(g));
++
++	/*
++	 * Mainline has no downstream "gpu" DVFS bus clock above gpcclk: use
++	 * the gpcclk registered below as the GPU clock, parented to the DT
++	 * "ref" clock (mainline name pll_g_ref, downstream pllg_ref).
++	 */
++	if (!platform->clk[0])
++		return -ENOSYS;
++	parent_name = __clk_get_name(platform->clk[0]);
++#else
+ 	/* make sure the clock is available */
+ 	if (!gk20a_clk_get(g))
+ 		return -ENOSYS;
++#endif
+ 
+ 	err = gm20b_init_clk_setup_sw(g);
+ 	if (err)
+@@ -845,6 +1009,10 @@
+ 
+ 	clk->g = g;
+ 	clk_register_clkdev(c, "gpcclk", "gpcclk");
++#if !defined(CONFIG_TEGRA_DVFS)
++	g->clk.tegra_clk = c;
++	g->clk.tegra_clk_parent = platform->clk[0];
++#endif
+ 
+ 	return err;
+ }
+@@ -1003,7 +1171,11 @@
+ 
+ 	/* power management configuration */
+ 	.railgate_delay_init	= 500,
++#if defined(CONFIG_TEGRA_DVFS)
+ 	.can_railgate_init	= true,
++#else
++	.can_railgate_init	= false,	/* no voltage scaling on mainline */
++#endif
+ 	.can_elpg_init          = true,
+ 	.enable_slcg            = true,
+ 	.enable_blcg            = true,
+@@ -1029,6 +1201,10 @@
+ 	.railgate = gm20b_tegra_railgate,
+ 	.unrailgate = gm20b_tegra_unrailgate,
+ 	.is_railgated = gk20a_tegra_is_railgated,
++#else
++	.railgate = gm20b_mainline_railgate,
++	.unrailgate = gm20b_mainline_unrailgate,
++	.is_railgated = gm20b_mainline_is_railgated,
+ #endif
+ 
+ 	.busy = gk20a_tegra_busy,
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/clk.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/clk.c
+@@ -122,6 +122,12 @@
+ 
+ 	c = clk_get_sys("gpu_ref", "gpu_ref");
+ 	if (IS_ERR(c)) {
++		/* mainline: no clkdev name; platform clk[0] is the DT "ref" clock */
++		struct gk20a_platform *platform =
++			gk20a_get_platform(dev_from_gk20a(g));
++
++		if (platform->clk[0])
++			return clk_get_rate(platform->clk[0]);
+ 		nvgpu_err(g, "failed to get GPCPLL reference clock");
+ 		return 0;
+ 	}

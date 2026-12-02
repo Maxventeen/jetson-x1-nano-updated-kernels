@@ -1,0 +1,23 @@
+# Kernel build (build/kernel/scripts): downloads, toolchain, source, objects, bundle
+build/kernel/downloads/
+build/kernel/toolchain/
+build/kernel/linux/
+build/kernel/build/
+build/kernel/out/
+build/kernel/results/*
+!build/kernel/results/.gitkeep
+
+# NVIDIA driver build (build/nvidia-oot/scripts): keep only the pinned checksum
+build/nvidia-oot/downloads/
+build/nvidia-oot/src/
+build/nvidia-oot/out/
+build/nvidia-oot/results/*
+!build/nvidia-oot/results/*.sha256
+
+# Release bundles go on the GitHub Releases page, not in git
+*.tar.gz
+*.tbz2
+*.deb
+netconsole-*.log
+__pycache__/
+*.pyc

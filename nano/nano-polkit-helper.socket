@@ -1,0 +1,12 @@
+[Unit]
+Description=polkit password bridge for the GNOME 42 session sandbox (mainline kernel)
+ConditionPathExists=/run/nano-mainline
+After=nano-mainline-flag.service
+
+[Socket]
+ListenStream=/run/nano-polkit-helper.sock
+SocketMode=0666
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

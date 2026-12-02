@@ -1,0 +1,177 @@
+From: Nano port
+Subject: [PATCH] drm/tegra: nvdec: Tegra210 TFBIF registers; resume trace
+
+The driver writes NVDEC's TFBIF activity-monitor registers (ACTIVE_MASK,
+ACTIVE_BORPS, ACTIVE_WEIGHT) at 0x2c4c.., where Tegra186 and later have them.
+On Tegra210 the TFBIF block sits at 0x1600 (stock L4T 32.7.6, t210.c: NVDEC
+mamask_addr 0x164c, borps_addr 0x1650; NVJPG and NVENC use 0x144c and 0x184c,
+which this driver already gets right). After the 0x2c4c writes at the end of
+runtime resume, the next CPU read of any NVDEC register stalled (SError) and
+the engine never accepted a host1x method.
+
+- Make the TFBIF base per-SoC: 0x1600 on Tegra210, 0x2c00 otherwise.
+- On Tegra210 skip the activity-monitor writes altogether: host1x actmon does
+  not register on this SoC (-19), so they serve nothing.
+- tegra_drm.nvdec_trace=1 (bring-up aid, default off) logs the falcon state at
+  each runtime-resume step, 20 ms apart so netconsole gets each line out.
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
+@@ -39,10 +39,17 @@
+ #define NVDEC_FALCON_UCLASS_METHOD_OFFSET	0x40
+ #define NVDEC_FALCON_UCLASS_METHOD_DATA		0x44
+ #define NVDEC_FALCON_DEBUGINFO			0x1094
+-#define NVDEC_TFBIF_TRANSCFG			0x2c44
+-#define NVDEC_TFBIF_ACTMON_ACTIVE_MASK		0x2c4c
+-#define NVDEC_TFBIF_ACTMON_ACTIVE_BORPS		0x2c50
+-#define NVDEC_TFBIF_ACTMON_ACTIVE_WEIGHT	0x2c54
++/*
++ * TFBIF registers, relative to the TFBIF block: at 0x2c00 on Tegra186 and later, at 0x1600
++ * on Tegra210 (stock L4T 32.7.6 t210.c: NVDEC mamask 0x164c, borps 0x1650). Writing the
++ * 0x2c4c.. offsets on Tegra210 hits unmapped space and wedges NVDEC's register bus.
++ */
++#define NVDEC_TFBIF_BASE_DEFAULT		0x2c00
++#define NVDEC_TFBIF(nvdec, reg)			(((nvdec)->config->tfbif_base ?: NVDEC_TFBIF_BASE_DEFAULT) + (reg))
++#define NVDEC_TFBIF_TRANSCFG			0x44
++#define NVDEC_TFBIF_ACTMON_ACTIVE_MASK		0x4c
++#define NVDEC_TFBIF_ACTMON_ACTIVE_BORPS		0x50
++#define NVDEC_TFBIF_ACTMON_ACTIVE_WEIGHT	0x54
+ #define NVDEC_AXI_RW_BANDWIDTH			512
+ 
+ #define NVDEC_CG_SLCG_CTRL			0x297c
+@@ -99,6 +106,12 @@
+ 	 * not as a device-tree subdomain (that one stopped mainline from booting).
+ 	 */
+ 	bool needs_nvjpg;
++	unsigned int tfbif_base;	/* 0: NVDEC_TFBIF_BASE_DEFAULT */
++	/*
++	 * Tegra210: leave the TFBIF activity-monitor registers alone. host1x actmon does not
++	 * register on this SoC ("failed to register host1x actmon: -19"), so they serve nothing.
++	 */
++	bool no_tfbif_actmon;
+ 	const struct nvdec_cg_reg *cg_regs;
+ };
+ 
+@@ -167,12 +180,36 @@
+ 	return 0;
+ }
+ 
++/*
++ * Bring-up aid (Tegra210 port): tegra_drm.nvdec_trace=1 logs NVDEC's falcon state at each
++ * runtime-resume step and waits 20 ms, so netconsole sends the line before the next step.
++ * If a step wedges NVDEC's register bus, the last line logged names it.
++ */
++static bool nvdec_trace;
++module_param(nvdec_trace, bool, 0644);
++MODULE_PARM_DESC(nvdec_trace, "log NVDEC falcon state at each runtime-resume step");
++
++static void nvdec_trace_step(struct nvdec *nvdec, const char *step, bool regs)
++{
++	if (!nvdec_trace)
++		return;
++	dev_info(nvdec->dev, "trace: %s\n", step);
++	mdelay(20);
++	if (!regs)
++		return;
++	dev_info(nvdec->dev, "trace: %s: cpuctl %08x idle %08x mbox0 %08x irqstat %08x itfen %08x dmactl %08x\n",
++		 step, nvdec_readl(nvdec, FALCON_CPUCTL), nvdec_readl(nvdec, FALCON_IDLESTATE),
++		 nvdec_readl(nvdec, 0x1040), nvdec_readl(nvdec, 0x1008),
++		 nvdec_readl(nvdec, FALCON_ITFEN), nvdec_readl(nvdec, FALCON_DMACTL));
++	mdelay(20);
++}
++
+ static int nvdec_boot_falcon(struct nvdec *nvdec)
+ {
+ 	int err;
+ 
+ 	if (nvdec->config->supports_sid)
+-		tegra_drm_program_iommu_regs(nvdec->dev, nvdec->regs, NVDEC_TFBIF_TRANSCFG);
++		tegra_drm_program_iommu_regs(nvdec->dev, nvdec->regs, NVDEC_TFBIF(nvdec, NVDEC_TFBIF_TRANSCFG));
+ 
+ 	err = falcon_boot(&nvdec->falcon);
+ 	if (err < 0)
+@@ -574,6 +611,9 @@
+ 
+ static void nvdec_actmon_reg_init(struct nvdec *nvdec)
+ {
++	if (nvdec->config->no_tfbif_actmon)
++		return;
++
+ 	if (nvdec->config->has_riscv) {
+ 		nvdec_writel(nvdec,
+ 			     NVDEC_FW_MTHD_ADDR_ACTMON_ACTIVE_MASK,
+@@ -595,11 +635,11 @@
+ 			     NVDEC_TFBIF_ACTMON_ACTIVE_MASK_DELAYED |
+ 			     NVDEC_TFBIF_ACTMON_ACTIVE_MASK_STALLED |
+ 			     NVDEC_TFBIF_ACTMON_ACTIVE_MASK_STARVED,
+-			     NVDEC_TFBIF_ACTMON_ACTIVE_MASK);
++			     NVDEC_TFBIF(nvdec, NVDEC_TFBIF_ACTMON_ACTIVE_MASK));
+ 
+ 		nvdec_writel(nvdec,
+ 			     NVDEC_TFBIF_ACTMON_ACTIVE_BORPS_ACTIVE,
+-			     NVDEC_TFBIF_ACTMON_ACTIVE_BORPS);
++			     NVDEC_TFBIF(nvdec, NVDEC_TFBIF_ACTMON_ACTIVE_BORPS));
+ 	}
+ }
+ 
+@@ -611,11 +651,11 @@
+ 
+ 	host1x_actmon_update_client_rate(client, rate, &weight);
+ 
+-	if (!weight)
++	if (!weight || config->no_tfbif_actmon)
+ 		return;
+ 
+ 	if (!config->has_riscv) {
+-		nvdec_writel(nvdec, weight, NVDEC_TFBIF_ACTMON_ACTIVE_WEIGHT);
++		nvdec_writel(nvdec, weight, NVDEC_TFBIF(nvdec, NVDEC_TFBIF_ACTMON_ACTIVE_WEIGHT));
+ 	} else {
+ 		nvdec_writel(nvdec,
+ 			     NVDEC_FW_MTHD_ADDR_ACTMON_ACTIVE_WEIGHT,
+@@ -657,6 +697,7 @@
+ 		return err;
+ 
+ 	usleep_range(10, 20);
++	nvdec_trace_step(nvdec, "clocks on", true);
+ 
+ 	if (nvdec->config->has_riscv) {
+ 		err = nvdec_boot_riscv(nvdec);
+@@ -666,12 +707,14 @@
+ 		err = nvdec_load_falcon_firmware(nvdec);
+ 		if (err < 0)
+ 			goto disable;
++		nvdec_trace_step(nvdec, "firmware loaded", false);
+ 
+ 		err = nvdec_boot_falcon(nvdec);
+ 		if (err < 0)
+ 			goto disable;
+ 	}
+ 
++	nvdec_trace_step(nvdec, "falcon booted", true);
+ 	nvdec_enable_slcg(nvdec);
+ 
+ 	/* Forcely set frequency as Fmax when device is resumed back */
+@@ -679,12 +722,14 @@
+ 	err = devfreq_resume_device(nvdec->devfreq);
+ 	if (err < 0)
+ 		goto disable;
++	nvdec_trace_step(nvdec, "devfreq resumed", true);
+ 
+ 	nvdec_actmon_reg_init(nvdec);
+ 
+ 	nvdec_count_weight_init(nvdec, nvdec->devfreq->scaling_max_freq);
+ 
+ 	host1x_actmon_enable(&nvdec->client.base);
++	nvdec_trace_step(nvdec, "resume done", true);
+ 
+ 	return 0;
+ 
+@@ -773,6 +818,8 @@
+ 	.supports_sid = false,
+ 	.has_fuse_clock = true,
+ 	.needs_nvjpg = true,
++	.tfbif_base = 0x1600,
++	.no_tfbif_actmon = true,
+ };
+ 
+ #define NVIDIA_TEGRA_186_NVDEC_FIRMWARE "nvidia/tegra186/nvdec.bin"

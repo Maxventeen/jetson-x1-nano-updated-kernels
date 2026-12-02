@@ -1,0 +1,25 @@
+#!/bin/sh
+# "sudo" for the GNOME 42 session sandbox (unprivileged: no setuid, real sudo cannot work).
+# Package management goes through the 22.04 PackageKit (polkit asks for your password):
+#   sudo apt install|remove|purge PKG...   sudo apt update   sudo apt upgrade|full-upgrade
+# Anything else: use a terminal on the host (e.g. SSH) for real root.
+# No pkcon -y: that marks the request non-interactive, and polkit then refuses instead of asking
+# for the password ("Failed to obtain authentication"). pkcon asks to confirm instead.
+if [ "$1" = apt ] || [ "$1" = apt-get ]; then
+	shift
+	cmd=$1
+	[ $# -gt 0 ] && shift
+	# drop apt flags pkcon does not take (-y, --yes, --no-install-recommends, ...)
+	pk=""
+	for a in "$@"; do case "$a" in -*) ;; *) pk="$pk $a" ;; esac; done
+	case "$cmd" in
+	install)                         exec pkcon install $pk ;;
+	remove|purge|autoremove)         [ -n "$pk" ] && exec pkcon remove $pk; echo "nothing to remove" ;;
+	update)                          exec pkcon refresh ;;
+	upgrade|full-upgrade|dist-upgrade) exec pkcon update ;;
+	*) echo "sudo (GNOME 42 sandbox): 'apt $cmd' is not supported here; read-only apt commands work without sudo" >&2; exit 1 ;;
+	esac
+fi
+echo "sudo is not available inside the GNOME 42 session sandbox." >&2
+echo "Install software with GNOME Software or 'sudo apt install PKG' (handled by PackageKit)." >&2
+exit 1

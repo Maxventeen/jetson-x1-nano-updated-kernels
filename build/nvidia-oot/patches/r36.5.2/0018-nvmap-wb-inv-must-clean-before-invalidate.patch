@@ -1,0 +1,83 @@
+From: Nano port
+Subject: nvmap: write back before invalidating for NVMAP_CACHE_OP_WB_INV on upstream kernels
+
+With NVMAP_UPSTREAM_KERNEL, inner_cache_maint() implements "write back and
+invalidate" with arch_invalidate_pmem(), which on arm64 is dcache_inval_poc():
+DC IVAC on every full line, discarding dirty data. nvmap uses WB_INV where CPU
+writes must reach a non-coherent device: freshly zeroed heap pages, dma-buf
+begin/end_cpu_access, mmap fault fills. On the Jetson Nano (GM20B is not
+IO-coherent) GNOME 42 on NVIDIA GL showed blocks of stale memory in glyphs,
+shadows and new surfaces, and egl-probe read garbage in cleared areas.
+
+Use the module's own __dma_flush_area (DC CIVAC), as the non-upstream build
+does. The same invalidate-only call follows CPU writes in nvmap_kunmap()
+(nvmap_core.c) and in the GPU-carveout scrub on free (nvmap_alloc.c): fix
+those too.
+
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_cache.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_cache.c
+@@ -56,12 +56,15 @@
+ 
+ void inner_cache_maint(unsigned int op, void *vaddr, size_t size)
+ {
++	/*
++	 * Write back AND invalidate. arch_invalidate_pmem() (the upstream-kernel
++	 * choice) is dcache_inval_poc() on arm64: DC IVAC, which discards dirty
++	 * lines. On a non-coherent GPU (Tegra210) that loses CPU writes the GPU
++	 * must see: zeroed new allocations, texture uploads through dma-buf CPU
++	 * access, page-fault fills. Use the module's own DC CIVAC routine.
++	 */
+ 	if (op == NVMAP_CACHE_OP_WB_INV)
+-#ifdef NVMAP_UPSTREAM_KERNEL
+-		arch_invalidate_pmem(vaddr, size);
+-#else
+ 		__dma_flush_area(vaddr, size);
+-#endif
+ 	else if (op == NVMAP_CACHE_OP_INV)
+ 		__dma_map_area_from_device(vaddr, size);
+ 	else
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_core.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_core.c
+@@ -112,11 +112,8 @@
+ 
+ 	if (h->flags != NVMAP_HANDLE_UNCACHEABLE &&
+ 	    h->flags != NVMAP_HANDLE_WRITE_COMBINE) {
+-#ifdef NVMAP_UPSTREAM_KERNEL
+-		arch_invalidate_pmem(addr, PAGE_SIZE);
+-#else
++		/* write back, then invalidate (see inner_cache_maint()) */
+ 		__dma_flush_area(addr, PAGE_SIZE);
+-#endif
+ 		outer_flush_range(paddr, paddr + PAGE_SIZE); /* FIXME */
+ 	}
+ 	iounmap((void __iomem *)addr);
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_alloc.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_alloc.c
+@@ -791,13 +791,9 @@
+ 									    MEMREMAP_WB);
+ 							if (cpu_addr != NULL) {
+ 								memset(cpu_addr, 0, granule_size);
+-#ifdef NVMAP_UPSTREAM_KERNEL
+-								arch_invalidate_pmem(cpu_addr,
+-										     granule_size);
+-#else
++								/* the zeroes must reach RAM: write back, then invalidate */
+ 								__dma_flush_area(cpu_addr,
+ 										 granule_size);
+-#endif
+ 								memunmap(cpu_addr);
+ 							}
+ 
+@@ -807,11 +803,8 @@
+ 								MEMREMAP_WB);
+ 						if (cpu_addr != NULL) {
+ 							memset(cpu_addr, 0, h->size);
+-#ifdef NVMAP_UPSTREAM_KERNEL
+-							arch_invalidate_pmem(cpu_addr, h->size);
+-#else
++							/* the zeroes must reach RAM: write back, then invalidate */
+ 							__dma_flush_area(cpu_addr, h->size);
+-#endif
+ 							memunmap(cpu_addr);
+ 						}
+ 					}

@@ -1,0 +1,107 @@
+From: Nano port
+Subject: [PATCH] drm/tegra: nvdec: on Tegra210, power up behind NVJPG
+
+On Tegra210 the NVDEC partition depends on the NVJPG partition. Stock L4T
+32.7.6 (4.9, drivers/platform/tegra/powergate/powergate-t21x.c,
+tegra210_pg_nvdec_unpowergate) powers NVJPG up first and NVDEC second, holds
+the nvjpg clock during NVDEC's power-up, and powers NVDEC down before NVJPG.
+On mainline, NVDEC's domain powers up alone, and the first register access
+in falcon_boot() stalls the bus (SError, panic).
+
+Making NVDEC's PMC domain a subdomain of NVJPG in the device tree kept
+mainline from booting at all, so express the dependency in the driver: a
+stateless runtime-PM device link from NVDEC (consumer) to NVJPG (supplier).
+Runtime PM then resumes NVJPG (its partition, clock and falcon) before
+NVDEC's own domain powers up, and suspends it after NVDEC. Probe defers until
+NVJPG is bound.
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
+@@ -90,6 +90,15 @@
+ 	 * register accesses then fault.
+ 	 */
+ 	bool has_fuse_clock;
++	/*
++	 * Tegra210: NVDEC needs the NVJPG partition powered. Stock 4.9 powers
++	 * NVJPG first and NVDEC second (and the reverse on power-down), holding
++	 * the nvjpg clock meanwhile (powergate-t21x.c, tegra210_pg_nvdec_
++	 * unpowergate); without it the first NVDEC register access stalls the
++	 * bus (SError). Expressed here as a runtime-PM device link NVDEC -> NVJPG,
++	 * not as a device-tree subdomain (that one stopped mainline from booting).
++	 */
++	bool needs_nvjpg;
+ 	const struct nvdec_cg_reg *cg_regs;
+ };
+ 
+@@ -107,6 +116,7 @@
+ 	struct devfreq *devfreq;
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct icc_path *icc_write;
++	struct device_link *nvjpg_link;
+ 
+ 	/* Platform configuration */
+ 	const struct nvdec_config *config;
+@@ -762,6 +772,7 @@
+ 	.version = 0x21,
+ 	.supports_sid = false,
+ 	.has_fuse_clock = true,
++	.needs_nvjpg = true,
+ };
+ 
+ #define NVIDIA_TEGRA_186_NVDEC_FIRMWARE "nvidia/tegra186/nvdec.bin"
+@@ -814,6 +825,18 @@
+ };
+ MODULE_DEVICE_TABLE(of, tegra_nvdec_of_match);
+ 
++static struct platform_device *nvdec_find_nvjpg(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "nvidia,tegra210-nvjpg");
++	struct platform_device *jpg;
++
++	if (!np)
++		return NULL;
++	jpg = of_find_device_by_node(np);
++	of_node_put(np);
++	return jpg;
++}
++
+ static int nvdec_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -953,6 +976,26 @@
+ 	tegra_drm_hwpm_register(&nvdec->hwpm, pdev->resource[0].start,
+ 		TEGRA_DRM_HWPM_IP_NVDEC);
+ 
++	if (nvdec->config->needs_nvjpg) {
++		struct platform_device *jpg = nvdec_find_nvjpg();
++
++		if (!jpg || !jpg->dev.driver) {
++			err = -EPROBE_DEFER;
++		} else {
++			/* NVJPG resumes before NVDEC's domain powers up, suspends after */
++			nvdec->nvjpg_link = device_link_add(dev, &jpg->dev,
++							    DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
++			err = nvdec->nvjpg_link ? 0 : -EINVAL;
++		}
++		if (jpg)
++			put_device(&jpg->dev);
++		if (err < 0) {
++			dev_err_probe(dev, err, "failed to link NVJPG (NVDEC needs its partition)\n");
++			goto exit_actmon;
++		}
++		dev_info(dev, "NVDEC powers up behind NVJPG (Tegra210 partition dependency)\n");
++	}
++
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_set_autosuspend_delay(dev, 500);
+@@ -974,6 +1017,9 @@
+ 
+ 	pm_runtime_disable(&pdev->dev);
+ 
++	if (nvdec->nvjpg_link)
++		device_link_del(nvdec->nvjpg_link);
++
+ 	tegra_drm_hwpm_unregister(&nvdec->hwpm, pdev->resource[0].start,
+ 		TEGRA_DRM_HWPM_IP_NVDEC);
+ 

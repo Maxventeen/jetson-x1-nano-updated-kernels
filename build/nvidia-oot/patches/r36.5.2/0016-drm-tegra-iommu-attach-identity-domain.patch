@@ -1,0 +1,21 @@
+From: Nano port
+Subject: drm/tegra: attach clients in identity IOMMU domains to the shared domain
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/drm.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/drm.c
+@@ -985,7 +985,14 @@
+ 	 * not the shared IOMMU domain, don't try to attach it to a different
+ 	 * domain. This allows using the IOMMU-backed DMA API.
+ 	 */
+-	if (domain && domain != tegra->domain)
++	/*
++	 * An identity (passthrough) domain is not a real attachment: mainline's
++	 * tegra-smmu puts every device in one by default (tegra_smmu_def_domain_type),
++	 * and without the shared domain the display controller can only scan out
++	 * physically contiguous buffers. Same test as mainline tegra-drm.
++	 */
++	if (domain && domain->type != IOMMU_DOMAIN_IDENTITY &&
++	    domain != tegra->domain)
+ 		return 0;
+ 
+ 	if (tegra->domain) {

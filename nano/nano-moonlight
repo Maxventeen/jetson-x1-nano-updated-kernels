@@ -1,0 +1,11 @@
+#!/bin/sh
+# Moonlight launcher for the GNOME 42 session, installed as /opt/jammy/usr/local/bin/moonlight;
+# the real binary is moved to moonlight.bin (push-moonlight.sh). Taking the binary's name means
+# every way of starting it (app grid, GNOME Shell's cached entry, a terminal) gets this. Run Qt and SDL natively on Wayland: on GNOME, Qt picks X11
+# (XWayland) by default, and NVIDIA's EGL works here only on Wayland (egl-wayland 1.1.13,
+# build-egl-wayland.sh). Under X11 Moonlight's EGL renderer failed ("Could not get EGL
+# display"), it fell back to the DRM renderer, which can't drive a display GNOME owns, and
+# streams ended with "Unable to initialize video decode".
+export QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-wayland}
+export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
+exec /usr/local/bin/moonlight.bin "$@"

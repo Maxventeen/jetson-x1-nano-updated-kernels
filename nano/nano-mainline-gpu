@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Boot-time GPU setup for the mainline (*-nano) kernel; does nothing on stock 4.9.
+# RAM (EMC) to the highest rate in the bootloader's table (1600 MHz), then NVIDIA's OOT nvgpu
+# with the podgov governor (oot-load.sh --with-nvgpu). The display stack is already up
+# (nano-mainline-display.service). Same steps as perf-setup.sh, as a service.
+set -uo pipefail
+case "$(uname -r)" in *-nano) ;; *) exit 0 ;; esac
+# Optional settings in /etc/default/nano-mainline-gpu:
+#   NANO_GPU_MAX_HZ=768000000   GPU clock cap (e.g. for a 3 A supply: at 921.6 MHz, 1.146 V, the
+#                               board browned out under glmark2); default: no cap
+#   NANO_NVGPU_PARAMS="...", NANO_GPU_LOAD_TARGET=400, NANO_GPU_GOVERNOR=...
+[[ -r /etc/default/nano-mainline-gpu ]] && { set -a; . /etc/default/nano-mainline-gpu; set +a; }
+E=/sys/kernel/debug/emc
+if [[ -r $E/available_rates ]]; then
+  max=$(tr ' ' '\n' < $E/available_rates | sort -n | tail -1)
+  echo "$max" > $E/min_rate && echo "EMC: $(cat /sys/kernel/debug/clk/emc/clk_rate) Hz"
+else
+  echo "EMC: no tegra210_emc debugfs; RAM stays at $(cat /sys/kernel/debug/clk/emc/clk_rate) Hz"
+fi
+/usr/local/sbin/nano-oot-load --with-nvgpu 2>&1 | grep -E "^== |^!!"
+[[ -e /dev/nvgpu/igpu0/ctrl ]] || { echo "nvgpu did not come up"; exit 1; }
+DF=/sys/class/devfreq/57000000.gpu
+if [[ -n ${NANO_GPU_MAX_HZ:-} && -w $DF/max_freq ]]; then
+  echo "$NANO_GPU_MAX_HZ" > $DF/max_freq && echo "GPU max: $(cat $DF/max_freq) Hz"
+fi

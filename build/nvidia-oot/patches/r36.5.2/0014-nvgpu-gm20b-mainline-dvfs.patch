@@ -1,0 +1,254 @@
+From: Nano port
+Subject: nvgpu: gm20b: voltage/frequency scaling on mainline (nouveau CVB tables, simple_ondemand)
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
+@@ -73,6 +73,7 @@
+ #if !defined(CONFIG_TEGRA_DVFS)
+ #include <linux/clk-provider.h>
+ #include <linux/regulator/consumer.h>
++#include <soc/tegra/fuse.h>
+ #endif
+ 
+ #define TEGRA_GK20A_BW_PER_FREQ 32
+@@ -536,6 +537,103 @@
+ 	bool powered;
+ } gm20b_mainline;
+ 
++/*
++ * GM20B voltage/frequency on mainline, from nouveau (nvkm/subdev/volt/gm20b.c,
++ * gk20a.c): vdd = max(CVB(speedo), vmin[speedo_id]) per GPC frequency. The
++ * non-noise-aware coefficients are used: nvgpu runs the GPCPLL in non-NA mode
++ * here, and that table asks for the higher (safer) voltages. Frequencies whose
++ * voltage would exceed GM20B_MAINLINE_VMAX_UV are left out.
++ */
++#define GM20B_MAINLINE_VMAX_UV	1227000		/* GM20B rail maximum */
++#define GM20B_MAINLINE_VSTEP_UV	20000		/* regulator target window */
++
++static const struct { u32 khz; int c0, c1, c2; } gm20b_mainline_cvb[] = {
++	{  76800, 1786666,  -85625, 1632 }, { 153600, 1846729,  -87525, 1632 },
++	{ 230400, 1910480,  -89425, 1632 }, { 307200, 1977920,  -91325, 1632 },
++	{ 384000, 2049049,  -93215, 1632 }, { 460800, 2122872,  -95095, 1632 },
++	{ 537600, 2201331,  -96985, 1632 }, { 614400, 2283479,  -98885, 1632 },
++	{ 691200, 2369315, -100785, 1632 }, { 768000, 2458841, -102685, 1632 },
++	{ 844800, 2550821, -104555, 1632 }, { 921600, 2647676, -106455, 1632 },
++};
++static const u32 gm20b_mainline_speedo_vmin[] = {
++	950000, 840000, 818750, 840000, 810000,		/* speedo id 0..4 */
++};
++
++static struct {
++	unsigned int n;
++	unsigned long hz[ARRAY_SIZE(gm20b_mainline_cvb)];
++	int uv[ARRAY_SIZE(gm20b_mainline_cvb)];
++} gm20b_dvfs;
++
++static void gm20b_mainline_dvfs_init(struct gk20a *g)
++{
++	int speedo = tegra_sku_info.gpu_speedo_value;
++	int id = tegra_sku_info.gpu_speedo_id;
++	u32 vmin;
++	unsigned int i;
++
++	if (gm20b_dvfs.n)
++		return;
++	vmin = (id >= 0 && id < ARRAY_SIZE(gm20b_mainline_speedo_vmin)) ?
++		gm20b_mainline_speedo_vmin[id] : gm20b_mainline_speedo_vmin[0];
++
++	for (i = 0; i < ARRAY_SIZE(gm20b_mainline_cvb); i++) {
++		int uv = DIV_ROUND_CLOSEST(gm20b_mainline_cvb[i].c2 * speedo, 100);
++
++		uv = DIV_ROUND_CLOSEST((uv + gm20b_mainline_cvb[i].c1) * speedo, 100) +
++			gm20b_mainline_cvb[i].c0;
++		uv = DIV_ROUND_UP(uv, 1000) * 1000;		/* round up to 1 mV */
++		uv = max_t(int, uv, vmin);
++		if (uv > GM20B_MAINLINE_VMAX_UV)
++			break;
++		gm20b_dvfs.hz[i] = gm20b_mainline_cvb[i].khz * 1000UL;
++		gm20b_dvfs.uv[i] = uv;
++		gm20b_dvfs.n = i + 1;
++	}
++	nvgpu_info(g, "DVFS (mainline): speedo id %d value %d, vmin %u uV, %u OPPs up to %lu Hz",
++		   id, speedo, vmin, gm20b_dvfs.n, gm20b_dvfs.n ? gm20b_dvfs.hz[gm20b_dvfs.n - 1] : 0);
++	for (i = 0; i < gm20b_dvfs.n; i++)
++		nvgpu_info(g, "  %6lu kHz  %7d uV", gm20b_dvfs.hz[i] / 1000, gm20b_dvfs.uv[i]);
++}
++
++unsigned long gm20b_mainline_dvfs_max_hz(void)
++{
++	return gm20b_dvfs.n ? gm20b_dvfs.hz[gm20b_dvfs.n - 1] : 0;
++}
++
++/* voltage needed at @hz: that of the lowest OPP at or above it */
++int gm20b_mainline_dvfs_uv(unsigned long hz)
++{
++	unsigned int i;
++
++	for (i = 0; i < gm20b_dvfs.n; i++)
++		if (hz <= gm20b_dvfs.hz[i])
++			return gm20b_dvfs.uv[i];
++	return -ERANGE;
++}
++
++int gm20b_mainline_dvfs_set_vdd(struct gk20a *g, int uv)
++{
++	int ret;
++
++	if (!gm20b_mainline.vdd)
++		return -ENODEV;
++	ret = regulator_set_voltage(gm20b_mainline.vdd, uv, uv + GM20B_MAINLINE_VSTEP_UV);
++	if (ret)
++		nvgpu_err(g, "cannot set vdd to %d uV: %d", uv, ret);
++	return ret;
++}
++
++static int gm20b_mainline_get_clk_freqs(struct device *dev,
++					unsigned long **freqs, int *num_freqs)
++{
++	if (!gm20b_dvfs.n)
++		return -EINVAL;
++	*freqs = gm20b_dvfs.hz;
++	*num_freqs = gm20b_dvfs.n;
++	return 0;
++}
++
+ static bool gm20b_mainline_is_railgated(struct device *dev)
+ {
+ 	return !gm20b_mainline.powered;
+@@ -591,6 +689,7 @@
+ 		return -ENODEV;
+ 	}
+ 
++	gm20b_mainline_dvfs_init(g);
+ 	ret = regulator_set_voltage(gm20b_mainline.vdd, GM20B_MAINLINE_VDD_UV,
+ 				    GM20B_MAINLINE_VDD_UV);
+ 	if (ret) {
+@@ -1205,10 +1304,15 @@
+ 	if (!gk20a_clk_get(g))
+ 		return rate;
+ 
++#if !defined(CONFIG_TEGRA_DVFS)
++	/* mainline: tegra_clk is nvgpu's gpcclk itself (its parent is pllg_ref) */
++	return clk_round_rate(g->clk.tegra_clk, rate);
++#else
+ 	return clk_round_rate(clk_get_parent(g->clk.tegra_clk), rate);
++#endif
+ }
+ 
+-static int gk20a_clk_get_freqs(struct device *dev,
++static int __maybe_unused gk20a_clk_get_freqs(struct device *dev,
+ 				unsigned long **freqs, int *num_freqs)
+ {
+ 	struct gk20a_platform *platform = gk20a_get_platform(dev);
+@@ -1284,7 +1388,11 @@
+ 
+ #if defined(CONFIG_COMMON_CLK)
+ 	.clk_round_rate = gk20a_round_clk_rate,
++#if defined(CONFIG_TEGRA_DVFS)
+ 	.get_clk_freqs = gk20a_clk_get_freqs,
++#else
++	.get_clk_freqs = gm20b_mainline_get_clk_freqs,
++#endif
+ #endif
+ 
+ #ifdef CONFIG_COMMON_CLK
+@@ -1297,7 +1405,11 @@
+ #ifdef CONFIG_TEGRA_BWMGR
+ 	.postscale = gm20b_tegra_postscale,
+ #endif
++#if defined(CONFIG_TEGRA_DVFS)
+ 	.devfreq_governor = "nvhost_podgov",
++#else
++	.devfreq_governor = "simple_ondemand",	/* in-kernel governor */
++#endif
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ 	.qos_min_notify = gk20a_scale_qos_min_notify,
+ 	.qos_max_notify = gk20a_scale_qos_max_notify,
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.h
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.h
+@@ -20,4 +20,12 @@
+ 
+ int gk20a_tegra_init_secure_alloc(struct gk20a_platform *platform);
+ 
++#if !defined(CONFIG_TEGRA_DVFS)
++struct gk20a;
++/* GM20B voltage/frequency scaling on mainline (platform_gk20a_tegra.c) */
++unsigned long gm20b_mainline_dvfs_max_hz(void);
++int gm20b_mainline_dvfs_uv(unsigned long hz);
++int gm20b_mainline_dvfs_set_vdd(struct gk20a *g, int uv);
++#endif
++
+ #endif
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/clk.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/clk.c
+@@ -32,6 +32,9 @@
+ #include "clk_ga10b.h"
+ #include "os_linux.h"
+ #include "platform_gk20a.h"
++#if !defined(CONFIG_TEGRA_DVFS)
++#include "platform_gk20a_tegra.h"
++#endif
+ 
+ #include <nvgpu/gk20a.h>
+ #include <nvgpu/clk_arb.h>
+@@ -43,12 +46,18 @@
+ 
+ #if !defined(CONFIG_TEGRA_DVFS)
+ /*
+- * Mainline T210 (see platform_gk20a_tegra.c): the GPU rail is fixed at the
+- * GM20B boot voltage (1.0 V) with no voltage scaling, so the GPC clock must
+- * stay in the range that voltage supports. Cap it conservatively (stock L4T
+- * idles at 76.8 MHz / 0.82 V; nvgpu's own initial GPCPLL is 435.2 MHz).
++ * Mainline T210 (see platform_gk20a_tegra.c): the GPC clock is limited by the
++ * DVFS table built there (voltage per frequency). Until that table exists,
++ * the rail sits at the GM20B boot voltage (1.0 V): cap conservatively.
+  */
+-#define GM20B_MAINLINE_GPCCLK_MAX_HZ	460800000UL
++#define GM20B_MAINLINE_GPCCLK_SAFE_HZ	460800000UL
++
++static unsigned long gm20b_mainline_gpcclk_max(void)
++{
++	unsigned long max = gm20b_mainline_dvfs_max_hz();
++
++	return max ? max : GM20B_MAINLINE_GPCCLK_SAFE_HZ;
++}
+ #endif
+ 
+ static unsigned long nvgpu_linux_clk_get_rate(struct gk20a *g, u32 api_domain)
+@@ -85,7 +94,26 @@
+ 	switch (api_domain) {
+ 	case CTRL_CLK_DOMAIN_GPCCLK:
+ #if !defined(CONFIG_TEGRA_DVFS)
+-		rate = min(rate, GM20B_MAINLINE_GPCCLK_MAX_HZ);
++		rate = min(rate, gm20b_mainline_gpcclk_max());
++		if (g->clk.tegra_clk && gm20b_mainline_dvfs_max_hz()) {
++			/* voltage up before the clock, down after it */
++			unsigned long cur = clk_get_rate(g->clk.tegra_clk);
++			int uv = gm20b_mainline_dvfs_uv(rate);
++
++			if (uv < 0) {
++				ret = uv;
++				break;
++			}
++			if (rate > cur) {
++				ret = gm20b_mainline_dvfs_set_vdd(g, uv);
++				if (ret)
++					break;
++			}
++			ret = clk_set_rate(g->clk.tegra_clk, rate);
++			if (!ret && rate < cur)
++				(void)gm20b_mainline_dvfs_set_vdd(g, uv);
++			break;
++		}
+ #endif
+ 		if (g->clk.tegra_clk)
+ 			ret = clk_set_rate(g->clk.tegra_clk, rate);
+@@ -179,7 +207,7 @@
+ 		 * round_rate op (gm20b_round_rate) clamps to this function.
+ 		 */
+ 		if (ret == 0)
+-			ret = (int)GM20B_MAINLINE_GPCCLK_MAX_HZ;
++			ret = (int)gm20b_mainline_gpcclk_max();
+ #endif
+ 		/* If dvfs not supported */
+ 		if (ret == 0 && g->ops.clk_arb.get_arbiter_clk_range != NULL) {

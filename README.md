@@ -1,0 +1,279 @@
+# Jetson Nano on mainline Linux 6.12: CUDA 12.6, GNOME 42, hardware video
+
+Runs the original **Jetson Nano 4GB developer kit** on **mainline Linux 6.12.119**. NVIDIA's last release for it is kernel 4.9, Ubuntu 18.04 and CUDA 10.2. The GPU keeps working: NVIDIA's JetPack 6 (r36.5.2) drivers, patched to support the Nano's Tegra X1 again, run on top of the mainline kernel. On top of that come an **Ubuntu 22.04 desktop (GNOME 42)**, **CUDA 12.6**, NVIDIA OpenGL/Vulkan, **hardware video decode**, and **Moonlight game streaming** at 1080p60.
+
+> **Status: working, experimental.** Tested on one board (B01 carrier, DisplayPort monitor). The stock NVIDIA system stays on the card and stays the default boot, so you can always go back.
+
+## Contents
+
+- [What works](#what-works)
+- [How it fits on the card](#how-it-fits-on-the-card)
+- [What you need](#what-you-need)
+- [Install](#install)
+- [Day-to-day use](#day-to-day-use)
+- [Recovery](#recovery)
+- [Building from source](#building-from-source)
+- [Repository layout](#repository-layout)
+
+## What works
+
+### Works
+
+| Area | Status | Notes |
+|---|---|---|
+| Boot | ✅ mainline 6.12.119 from SD | one-shot trial boots, or as the default |
+| CPU, RAM, USB, Ethernet, SD | ✅ | 4 cores with frequency scaling, RAM at 1600 MHz, USB 3 |
+| Display | ✅ DisplayPort | tested at 1280x1024@60 |
+| Desktop | ✅ GNOME Shell 42.9 (Wayland), GPU-composited | NVIDIA GLES 3.2 on the Maxwell GPU |
+| OpenGL | ✅ OpenGL 4.6 (X11 apps), GLES 3.2 (Wayland apps) | glmark2 score 669 |
+| Vulkan | ✅ Vulkan 1.3 | windows through a small WSI layer (one CPU copy per frame) |
+| CUDA | ✅ CUDA 12.6, `sm_53` | `deviceQuery` and cuda-samples pass |
+| GPU clock scaling, thermal | ✅ | fan, hardware throttling at 90 °C |
+| Hardware video decode | ✅ H.264 and HEVC (8-bit) | GStreamer `nvv4l2decoder`; FFmpeg `h264_nvmpi`/`hevc_nvmpi`, ~97 fps at 1080p |
+| Moonlight streaming | ✅ 1080p60 HEVC from a Sunshine PC | hardware decode, native Wayland |
+| Installing apps | ✅ GNOME Software and `sudo apt` (Ubuntu 22.04 packages), Firefox, Flatpak | |
+
+### Partly working
+
+| Area | Status |
+|---|---|
+| Flatpak apps (e.g. Chromium) | run, but with **software rendering**: Flatpak runtimes have no NVIDIA Tegra GL |
+| GPU performance | GL texture compression is off (it corrupted the desktop), costing 20–35% in heavy scenes |
+| Vulkan | no vsync on X11; `VK_KHR_display` (no compositor) fails |
+| Video in browsers | software decode only: browsers can't use NVDEC |
+| Audio | no sound server in the desktop; Moonlight audio not set up |
+| Power | **a 5 V 3 A supply is marginal.** The board has powered off under load. Clock caps below keep it stable; a 4 A supply is better |
+
+### Not working / not done
+
+NVENC (hardware encode), CSI camera, HDMI (untested, DisplayPort only), Wi-Fi/Bluetooth/suspend (untested), 10-bit HEVC, Snaps, Google Chrome (no ARM64 Linux build). A few stock L4T services fail harmlessly on mainline (`nvargus-daemon`, `nvphs`, ...).
+
+## How it fits on the card
+
+You start from NVIDIA's stock SD card image and add three things. The stock system is never replaced:
+
+```
+SD card (one ext4 partition)
+├── stock L4T 32.7.6: Ubuntu 18.04 + kernel 4.9     ← boot entry "primary" (default)
+├── /boot/Image-6.12.119-nano, /lib/modules/...     ← boot entry "mainline": the new kernel
+├── /opt/nano-oot/6.12.119-nano/                    ← NVIDIA's GPU/display/video drivers, patched
+└── /opt/jammy/                                     ← Ubuntu 22.04: GNOME 42, CUDA 12.6,
+                                                      NVIDIA GL/Vulkan/video libraries, apps
+```
+
+On a mainline boot, the 18.04 system's systemd loads the drivers and then starts GNOME 42 from `/opt/jammy` in a sandbox instead of the 18.04 login screen. **It isn't a native 22.04 install:** 18.04 is still the base system underneath. Everything you use in the desktop (apps, `apt`, GNOME Software) is 22.04.
+
+## What you need
+
+- **Jetson Nano Developer Kit 4GB, B01 carrier**, with a fan.
+- **Power:** a 5 V **4 A** barrel supply with the J48 jumper fitted. A 3 A supply works with the clock caps in step 3, but has powered the board off.
+- **microSD card, 64 GB** or larger. The finished card uses about 25 GB.
+- **DisplayPort monitor** (HDMI is untested), **Ethernet**, keyboard and mouse.
+- A PC to flash the card and to SSH into the Nano. Building from source and building Moonlight need a Linux x86_64 PC.
+
+## Install
+
+Commands marked **On the Nano** run on the Nano, over SSH or in a terminal there. Steps 1–3 run on the stock system.
+
+### 1. Flash the stock image
+
+1. Download the **Jetson Nano Developer Kit SD Card Image** (JetPack 4.6.x) from NVIDIA's [Jetson download center](https://developer.nvidia.com/embedded/downloads).
+2. Flash it with [balenaEtcher](https://etcher.balena.io/), or on Linux (replace `/dev/sdX` with your card; `lsblk` shows it, and everything on it is erased):
+   ```bash
+   unzip -p jetson-nano-jp46*-sd-card-image.zip | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+   ```
+3. Boot the Nano, finish the first-boot setup (the user you create here becomes the desktop user), then update to the final release, L4T 32.7.6:
+
+   **On the Nano:**
+   ```bash
+   sudo apt update && sudo apt full-upgrade -y
+   sudo apt install -y git device-tree-compiler curl
+   cat /etc/nv_tegra_release        # should say R32 (release), REVISION: 7.6
+   sudo reboot
+   ```
+
+### 2. Get this repository and the kernel bundles
+
+**On the Nano** (replace `<github-user>` with this repository's owner):
+```bash
+git clone https://github.com/<github-user>/jetson-nano-mainline.git ~/jetson-nano-mainline
+cd ~/jetson-nano-mainline
+R=https://github.com/<github-user>/jetson-nano-mainline/releases/latest/download
+for f in nano-6.12.119-nano.tar.gz nano-oot-r36.5.2-6.12.119-nano.tar.gz; do
+  curl -fLO "$R/$f" && curl -fLO "$R/$f.sha256"
+done
+sha256sum -c nano-6.12.119-nano.tar.gz.sha256 nano-oot-r36.5.2-6.12.119-nano.tar.gz.sha256
+```
+To build the bundles yourself instead, see [Building from source](#building-from-source), then copy the two `.tar.gz` files and their `.sha256` files to `~/jetson-nano-mainline` on the Nano.
+
+### 3. Install the kernel and drivers, then test boot
+
+**On the Nano**, in `~/jetson-nano-mainline`:
+```bash
+# Kernel, modules and device tree (adds a "mainline" boot entry; stock stays the default).
+# The in-tree host1x/tegra-drm are blacklisted so NVIDIA's drivers can take over.
+mkdir -p ~/nano-mainline && tar -xzf nano-6.12.119-nano.tar.gz -C ~/nano-mainline
+sudo ~/nano-mainline/nano/install-on-nano.sh --append "modprobe.blacklist=host1x,tegra_drm"
+
+# NVIDIA drivers (/opt/nano-oot), display service, video engine firmware names
+sudo tar -xzf nano-oot-r36.5.2-6.12.119-nano.tar.gz -C / ./opt
+sudo nano/install-display.sh
+sudo nano/install-video-firmware.sh
+```
+
+**With a 3 A power supply**, cap the clocks (applies to both kernels). Skip this with a 4 A supply:
+```bash
+printf 'NANO_CPU_MAX_KHZ=1224000\nNANO_GPU_MAX_HZ=614400000\n' | sudo tee /etc/default/nano-mainline-limits
+echo 'NANO_GPU_MAX_HZ=614400000' | sudo tee /etc/default/nano-mainline-gpu
+```
+
+**Test boot** the new kernel once. If anything goes wrong, the next reboot goes back to stock:
+```bash
+sudo ~/nano-mainline/nano/trial-boot.sh --reboot
+```
+SSH comes back on the same address; `uname -r` should print `6.12.119-nano`. If the board doesn't come back within about 3 minutes, see [Recovery](#recovery).
+
+### 4. Install Ubuntu 22.04 and the GNOME 42 desktop
+
+This takes a while; `/opt/jammy` ends up around 9 GB. **On the Nano** (either kernel), in `~/jetson-nano-mainline`:
+
+```bash
+# Ubuntu 22.04 base, CUDA 12.6 and NVIDIA's r36.5.2 core libraries in /opt/jammy
+sudo nano/make-jammy.sh
+```
+
+NVIDIA's graphics and video libraries (unpacked rather than installed: their install scripts expect a newer Jetson):
+```bash
+V=36.5.2-20260716114719
+sudo mkdir -p /opt/jammy/root/nano-src/debs && sudo cp nano/* /opt/jammy/root/nano-src/
+sudo nano/jammy.sh sh -c "cd /root/nano-src/debs && apt-get download \
+  nvidia-l4t-3d-core=$V nvidia-l4t-wayland=$V nvidia-l4t-x11=$V nvidia-l4t-init=$V nvidia-l4t-gbm=$V \
+  nvidia-l4t-multimedia=$V nvidia-l4t-multimedia-utils=$V nvidia-l4t-gstreamer=$V &&
+  for d in *.deb; do dpkg-deb -x \$d /; done && bash /root/nano-src/setup-3d.sh"
+```
+
+GNOME 42:
+```bash
+sudo nano/jammy.sh bash -c "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  gnome-session gnome-shell gnome-settings-daemon gnome-terminal nautilus gnome-control-center \
+  xwayland bubblewrap dbus-x11 at-spi2-core gnome-keyring yaru-theme-gtk yaru-theme-icon \
+  yaru-theme-gnome-shell yaru-theme-sound fonts-ubuntu fonts-cantarell adwaita-icon-theme-full \
+  gsettings-desktop-schemas gnome-shell-extension-ubuntu-dock mesa-utils mesa-utils-extra \
+  librsvg2-common glib-networking xdg-desktop-portal-gnome ubuntu-session gnome-screenshot \
+  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
+```
+
+The desktop session, GPU services, native Wayland GL and Vulkan. Run `install-gnome42.sh` with `sudo` as the user who will use the desktop:
+```bash
+sudo bash nano/install-gnome42.sh --enable    # mainline boots now start GNOME 42
+sudo bash nano/build-egl-wayland.sh           # egl-wayland 1.1.13 (native Wayland GL apps)
+sudo bash nano/install-vulkan.sh              # Vulkan loader + the WSI layer
+```
+
+Boot into the desktop:
+```bash
+sudo ~/nano-mainline/nano/trial-boot.sh --reboot
+```
+
+### 5. Optional: Firefox and Flatpak
+
+**On the Nano:**
+```bash
+sudo bash nano/add-mozilla-repo.sh    # then, in a desktop terminal: sudo apt install firefox
+```
+In a terminal **inside the GNOME 42 desktop**, as your user (adds Flathub; apps use software rendering):
+```bash
+sh ~/jetson-nano-mainline/nano/setup-flatpak.sh
+```
+
+### 6. Optional: Moonlight game streaming
+
+Moonlight is built on the PC: a full compile on the Nano can power it off. The PC builds in an arm64 copy of the 22.04 tree under qemu.
+
+**On the PC** (Linux x86_64), in a clone of this repository:
+```bash
+sudo pacman -S qemu-user-static qemu-user-static-binfmt          # Arch/Manjaro
+# sudo apt install qemu-user-static binfmt-support               # Debian/Ubuntu
+pc/make-jammy-pc.sh                                              # → ~/nano-build/jammy
+JOBS=$(nproc) build/moonlight/build-moonlight.sh --pc            # libnvmpi + FFmpeg 7.1 + moonlight-qt
+```
+
+**On the Nano**, install Moonlight's runtime libraries into the 22.04 tree (about 300 MB):
+```bash
+sudo nano/jammy.sh bash -c "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  libdrm-dev libegl-dev libgles-dev libwayland-dev libx11-dev libssl-dev libopus-dev \
+  libsdl2-dev libsdl2-ttf-dev qt6-base-dev libqt6opengl6-dev qt6-declarative-dev libqt6svg6-dev \
+  qt6-wayland qml6-module-qtquick-controls qml6-module-qtquick-templates \
+  qml6-module-qtquick-layouts qml6-module-qtqml-workerscript qml6-module-qtquick-window \
+  qml6-module-qtquick && apt-get clean"
+```
+
+**On the PC**, copy it over. This needs SSH key login and `sudo` without a password prompt on the Nano:
+```bash
+pc/push-moonlight.sh <user>@<nano-ip>
+```
+Moonlight appears in the app grid. Add your PC running [Sunshine](https://github.com/LizardByte/Sunshine), pair, and stream. Ctrl+Alt+Shift+S shows the decoder in use (`hevc_nvmpi`/`h264_nvmpi`).
+
+## Day-to-day use
+
+- **Boot mainline once:** `sudo ~/nano-mainline/nano/trial-boot.sh --reboot`. The next reboot is stock again.
+- **Make mainline the default:**
+  ```bash
+  sudo sed -i 's/^DEFAULT .*/DEFAULT mainline/' /boot/extlinux/extlinux.conf
+  ```
+  Undo with `DEFAULT primary`. Stock stays on the card either way.
+- **Turn off the GNOME 42 desktop on mainline:** `sudo rm /etc/nano-gnome42.enable`. Stock always gets its own 18.04 desktop.
+- **Install software:** GNOME Software, or `sudo apt install ...` in a desktop terminal (22.04 packages).
+
+### Known issues
+
+- If mainline dies before it reaches userspace, every boot keeps going to mainline until you fix the card from a PC (see [Recovery](#recovery)).
+- One boot hung while the GPU driver loaded; a power cycle fixed it.
+- After you log out of GNOME 42, the 18.04 login screen (gdm) comes back. To start GNOME 42 again without rebooting, stop gdm, wait a few seconds, then: `sudo touch /run/nano-gnome42-active; sudo systemctl start nano-gnome42`.
+
+## Recovery
+
+If a mainline boot never comes back, power off and put the card in a Linux PC. Find it with `lsblk`, then run, from a clone of this repository:
+```bash
+sudo pc/recover-sd.sh /dev/sdX                          # boot entry back to stock
+sudo pc/recover-sd.sh /dev/sdX --restore-dtb <suffix>   # also restore a saved device tree
+```
+Device-tree updates keep the previous DTB as `tegra210-p3450-0000.dtb.<suffix>`. Boot stock, then `journalctl -b -1` shows the failed boot's log, if it got that far.
+
+**No serial console?** The kernel log can be streamed over the network. Install with `install-on-nano.sh --netconsole <pc-ip> ...` in step 3, and run `pc/netconsole-listen.sh` on the PC (needs `socat`) before you reboot. It logs to `./netconsole-<time>.log`.
+
+## Building from source
+
+The release bundles are built from mainline Linux 6.12.119 and NVIDIA's r36.5.2 public sources, with the patches in this repository. To build them yourself you need a Linux x86_64 PC with about 30 GB free, git, make, gcc, bc, flex, bison, openssl, zstd, curl and gpg. Tested on Manjaro. The kernel's packaging step takes `xusb.bin` from the PC's `/usr/lib/firmware` (the `linux-firmware` package, zstd-compressed as on Arch).
+
+```bash
+# Kernel 6.12.119 + device tree → build/kernel/out/nano-6.12.119-nano.tar.gz
+cd build/kernel
+scripts/00-toolchain.sh        # kernel.org GCC 14.4 cross compiler (signature checked)
+scripts/01-fetch-kernel.sh     # linux-stable v6.12.119 + patches/
+scripts/02-configure.sh        # arm64 defconfig + config/nano.config
+scripts/03-build.sh
+scripts/04-package.sh
+
+# NVIDIA r36.5.2 drivers + patches → build/nvidia-oot/out/nano-oot-r36.5.2-6.12.119-nano.tar.gz
+cd ../nvidia-oot
+scripts/01-fetch-sources.sh    # public_sources.tbz2 (sha256 pinned in results/)
+scripts/02-build-oot.sh
+scripts/03-package-oot.sh
+```
+
+## Repository layout
+
+| Folder | What | Runs on |
+|---|---|---|
+| `nano/` | install scripts, services and helpers for the board | the Nano |
+| `pc/` | recovery, netconsole listener, Moonlight build tree and push | the PC |
+| `build/kernel/` | kernel build: scripts, config fragment, device tree, 3 kernel patches, and the scripts bundled into the kernel tarball (`nano/`: install, trial boot, clock caps) | the PC |
+| `build/nvidia-oot/` | NVIDIA driver build: scripts and 26 patches that bring Tegra210 back to the r36.5.2 drivers | the PC |
+| `build/moonlight/` | Moonlight + FFmpeg (NVDEC) build script and a jetson-ffmpeg patch | PC or Nano |
+
+No NVIDIA binaries, kernel sources or Ubuntu packages are stored here. The scripts download them from kernel.org, NVIDIA and Ubuntu and check their checksums.
+
+## Disclaimer
+
+This is an unofficial hobby project, not affiliated with or supported by NVIDIA. It changes your board's boot configuration. The stock system stays on the card and stays the default boot entry, but keep a backup of anything on the card that matters.

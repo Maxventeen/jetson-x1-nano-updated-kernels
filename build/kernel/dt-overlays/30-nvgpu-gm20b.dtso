@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0
+// hand the GM20B to NVIDIA's OOT nvgpu instead of nouveau. Mainline's node already
+// has what nvgpu's probe reads: reg (BAR0, BAR1), stall/nonstall interrupts, "gpu"/"pwr"/"ref"
+// clocks, the "gpu" reset, iommus and vdd-supply (p3450 board file). Only "nvidia,tegra210-gm20b"
+// is listed, so nouveau ("nvidia,gm20b") can never bind it. nvidia,host1x: nvgpu uses host1x
+// syncpoints (stock L4T 32.7.6 has the same property). nano_host1x is labelled in dt/nano.dts.
+// resets: adds the memory-controller hot reset for the GPU client (see below).
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/tegra210-car.h>
+#include <dt-bindings/memory/tegra210-mc.h>
+
+&{/gpu@57000000} {
+	compatible = "nvidia,tegra210-gm20b";
+	nvidia,host1x = <&nano_host1x>;
+	/*
+	 * "mc": the GPU memory-client hot reset. Stock L4T releases it after
+	 * power-up (tegra_mc_flush_done); with it asserted, BAR0 reads fault.
+	 * nvgpu's own reset_control_get(NULL) still gets index 0, the CAR reset.
+	 */
+	resets = <&tegra_car 184>, <&mc TEGRA210_MC_RESET_GPU>;
+	reset-names = "gpu", "mc";
+	/*
+	 * "fuse": stock nvgpu holds the fuse clock on while the GPU leaves
+	 * reset (the fuse block streams the GPU's fuses to it then). The first
+	 * three are mainline's own entries.
+	 */
+	clocks = <&tegra_car TEGRA210_CLK_GPU>, <&tegra_car TEGRA210_CLK_PLL_P_OUT5>,
+		 <&tegra_car TEGRA210_CLK_PLL_G_REF>, <&tegra_car TEGRA210_CLK_FUSE>;
+	clock-names = "gpu", "pwr", "ref", "fuse";
+	/*
+	 * The OOT nvgpu build reads its fuses through nvmem cells (Orin style)
+	 * instead of tegra_fuse_readl(). Cells are defined on the fuse node below.
+	 */
+	nvmem-cells = <&gpu_gcplex_config>, <&gpu_calibration>;
+	nvmem-cell-names = "gcplex-config-fuse", "calibration";
+};
+
+/*
+ * Mainline's T210 fuse driver is an nvmem provider whose offsets match
+ * tegra_fuse_readl() (the values nvgpu's non-nvmem path and nouveau use).
+ * A fixed-layout container is parsed by the nvmem core for any provider.
+ */
+&{/fuse@7000f800} {
+	nvmem-layout {
+		compatible = "fixed-layout";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		gpu_gcplex_config: gcplex-config-fuse@1c8 {	/* FUSE_GCPLEX_CONFIG_FUSE_0 */
+			reg = <0x1c8 0x4>;
+		};
+		gpu_calibration: calibration@204 {		/* FUSE_RESERVED_CALIB0_0 */
+			reg = <0x204 0x4>;
+		};
+		/*
+		 * No pdi0/pdi1 (0x300/0x304): beyond the T210 fuse nvmem size (0x300),
+		 * and an out-of-range cell can fail the whole fuse nvmem registration.
+		 */
+	};
+};

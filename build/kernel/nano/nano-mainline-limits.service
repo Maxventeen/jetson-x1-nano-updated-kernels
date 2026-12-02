@@ -1,0 +1,12 @@
+[Unit]
+Description=CPU/GPU clock caps for the 5 V 3 A supply (stock and mainline kernels)
+Documentation=file:///usr/local/sbin/nano-mainline-limits
+# After L4T's nvpmodel: its MAXN profile writes "no limit" (-1) to scaling_max_freq.
+After=systemd-modules-load.service nvpmodel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nano-mainline-limits
+
+[Install]
+WantedBy=multi-user.target

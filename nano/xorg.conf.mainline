@@ -1,0 +1,11 @@
+# Xorg on the mainline kernel (installed as /etc/X11/xorg.conf.mainline, bind-mounted over
+# /etc/X11/xorg.conf by nano-mainline-display.service on *-nano kernels only; stock 4.9 keeps
+# L4T's NVIDIA config). KMS through tegra-drm with the generic modesetting driver.
+# AccelMethod none: no glamor (Mesa's tegra GBM/GL needs nouveau, which is not used here);
+# OpenGL clients such as gnome-shell fall back to Mesa's software renderer (llvmpipe).
+Section "Device"
+    Identifier  "TegraKMS"
+    Driver      "modesetting"
+    Option      "kmsdev" "/dev/dri/card0"
+    Option      "AccelMethod" "none"
+EndSection

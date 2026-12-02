@@ -1,0 +1,145 @@
+From: Nano port
+Subject: [PATCH] gpu: host1x: bounce gathers above 4 GiB on host1x without GATHER_W
+
+host1x before Tegra186 (no GATHER_W opcode, has_wide_gather false) fetches
+gathers through a 32-bit address. On the Jetson Nano every IOMMU group runs an
+identity domain, so host1x has no domain of its own and a gather's DMA address
+is its physical address. With host1x05's 34-bit DMA mask, the gather buffers
+tegra-drm allocates land above 4 GiB about half the time (RAM ends at
+0x17fffffff); submit_gathers() then drops them ("invalid gather for push
+buffer 0x...") and the job times out.
+
+After relocation, copy any job whose gathers reach above 4 GiB into pages from
+ZONE_DMA32, map them for host1x and point the gathers there; free them at
+unpin. Jobs whose gathers already sit below 4 GiB are untouched.
+
+--- a/nvidia-oot/drivers/gpu/host1x/include/linux/host1x-next.h
++++ b/nvidia-oot/drivers/gpu/host1x/include/linux/host1x-next.h
+@@ -341,6 +341,11 @@
+ 	dma_addr_t gather_copy;
+ 	u8 *gather_copy_mapped;
+ 
++	/* Gathers bounced below 4 GiB for host1x without GATHER_W (Tegra210 and older) */
++	struct page *gather_bounce;
++	unsigned int gather_bounce_order;
++	dma_addr_t gather_bounce_dma;
++
+ 	/* Check if register is marked as an address reg */
+ 	int (*is_addr_reg)(struct device *dev, u32 class, u32 reg);
+ 
+--- a/nvidia-oot/drivers/gpu/host1x/job.c
++++ b/nvidia-oot/drivers/gpu/host1x/job.c
+@@ -611,6 +611,89 @@
+ 	return 0;
+ }
+ 
++/*
++ * host1x before Tegra186 (no GATHER_W opcode) fetches gathers through a 32-bit address.
++ * Without an IOMMU domain for host1x (the Nano runs identity domains), a gather's DMA
++ * address is its physical address, and with host1x's 34-bit DMA mask the gather buffers
++ * tegra-drm allocates can sit above 4 GiB: submit_gathers() then drops the gather
++ * ("invalid gather for push buffer") and the job times out. Copy such gathers, after
++ * relocation, into pages below 4 GiB.
++ */
++static int host1x_job_bounce_gathers(struct host1x *host, struct host1x_job *job)
++{
++	size_t size = 0, offset = 0;
++	bool high = false;
++	unsigned int i, order;
++	struct page *page;
++	dma_addr_t dma;
++	u8 *vaddr;
++
++	if (host->info->has_wide_gather || job->enable_firewall)
++		return 0;
++
++	for (i = 0; i < job->num_cmds; i++) {
++		struct host1x_job_gather *g = &job->cmds[i].gather;
++
++		if (job->cmds[i].type != HOST1X_JOB_CMD_GATHER || !g->words)
++			continue;
++		size += g->words * sizeof(u32);
++		if (upper_32_bits(g->base + g->offset + g->words * sizeof(u32) - 1))
++			high = true;
++	}
++	if (!high)
++		return 0;
++
++	order = get_order(size);
++	page = alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_NOWARN, order);
++	if (!page)
++		return -ENOMEM;
++	vaddr = page_address(page);
++
++	for (i = 0; i < job->num_cmds; i++) {
++		struct host1x_job_gather *g = &job->cmds[i].gather;
++		void *src;
++
++		if (job->cmds[i].type != HOST1X_JOB_CMD_GATHER || !g->words)
++			continue;
++		src = host1x_bo_mmap(g->bo);
++		if (IS_ERR_OR_NULL(src)) {
++			__free_pages(page, order);
++			return src ? PTR_ERR(src) : -ENOMEM;
++		}
++		memcpy(vaddr + offset, src + g->offset, g->words * sizeof(u32));
++		host1x_bo_munmap(g->bo, src);
++		offset += g->words * sizeof(u32);
++	}
++
++	dma = dma_map_page(host->dev, page, 0, PAGE_SIZE << order, DMA_TO_DEVICE);
++	if (dma_mapping_error(host->dev, dma)) {
++		__free_pages(page, order);
++		return -ENOMEM;
++	}
++	if (upper_32_bits(dma + size - 1)) {
++		dma_unmap_page(host->dev, dma, PAGE_SIZE << order, DMA_TO_DEVICE);
++		__free_pages(page, order);
++		return -ENOMEM;
++	}
++
++	offset = 0;
++	for (i = 0; i < job->num_cmds; i++) {
++		struct host1x_job_gather *g = &job->cmds[i].gather;
++
++		if (job->cmds[i].type != HOST1X_JOB_CMD_GATHER || !g->words)
++			continue;
++		g->base = dma + offset;
++		g->offset = 0;
++		offset += g->words * sizeof(u32);
++	}
++
++	job->gather_bounce = page;
++	job->gather_bounce_order = order;
++	job->gather_bounce_dma = dma;
++
++	return 0;
++}
++
+ int host1x_job_pin(struct host1x_job *job, struct device *dev)
+ {
+ 	int err;
+@@ -657,6 +740,9 @@
+ 			break;
+ 	}
+ 
++	if (!err)
++		err = host1x_job_bounce_gathers(host, job);
++
+ out:
+ 	if (err)
+ 		host1x_job_unpin(job);
+@@ -689,6 +775,13 @@
+ 	if (job->gather_copy_size)
+ 		dma_free_wc(host->dev, job->gather_copy_size,
+ 			    job->gather_copy_mapped, job->gather_copy);
++
++	if (job->gather_bounce) {
++		dma_unmap_page(host->dev, job->gather_bounce_dma,
++			       PAGE_SIZE << job->gather_bounce_order, DMA_TO_DEVICE);
++		__free_pages(job->gather_bounce, job->gather_bounce_order);
++		job->gather_bounce = NULL;
++	}
+ }
+ EXPORT_SYMBOL(host1x_job_unpin);
+ 

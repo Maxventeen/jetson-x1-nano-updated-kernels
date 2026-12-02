@@ -1,0 +1,88 @@
+From: Nano port
+Subject: drm/tegra: engine devfreq: don't loop forever when clk_round_rate() gives a zero step (T210 divider clocks)
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/vic.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/vic.c
+@@ -206,6 +206,14 @@
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	/*
++	 * clk_round_rate(min_rate + 1) is the next step up on BPMP-managed clocks
++	 * (Orin), but plain divider clocks (Tegra210) round it back down to
++	 * min_rate: a zero margin would loop here forever.
++	 */
++	if (margin == 0)
++		margin = max_rate > min_rate ? DIV_ROUND_UP(max_rate - min_rate, 16) : 1;
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(vic->dev, rate, 0);
+ 		rate += margin;
+--- a/nvidia-oot/drivers/gpu/drm/tegra/nvenc.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/nvenc.c
+@@ -188,6 +188,14 @@
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	/*
++	 * clk_round_rate(min_rate + 1) is the next step up on BPMP-managed clocks
++	 * (Orin), but plain divider clocks (Tegra210) round it back down to
++	 * min_rate: a zero margin would loop here forever.
++	 */
++	if (margin == 0)
++		margin = max_rate > min_rate ? DIV_ROUND_UP(max_rate - min_rate, 16) : 1;
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvenc->dev, rate, 0);
+ 		rate += margin;
+--- a/nvidia-oot/drivers/gpu/drm/tegra/nvjpg.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/nvjpg.c
+@@ -185,6 +185,14 @@
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	/*
++	 * clk_round_rate(min_rate + 1) is the next step up on BPMP-managed clocks
++	 * (Orin), but plain divider clocks (Tegra210) round it back down to
++	 * min_rate: a zero margin would loop here forever.
++	 */
++	if (margin == 0)
++		margin = max_rate > min_rate ? DIV_ROUND_UP(max_rate - min_rate, 16) : 1;
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvjpg->dev, rate, 0);
+ 		rate += margin;
+--- a/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/nvdec.c
+@@ -296,6 +296,14 @@
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	/*
++	 * clk_round_rate(min_rate + 1) is the next step up on BPMP-managed clocks
++	 * (Orin), but plain divider clocks (Tegra210) round it back down to
++	 * min_rate: a zero margin would loop here forever.
++	 */
++	if (margin == 0)
++		margin = max_rate > min_rate ? DIV_ROUND_UP(max_rate - min_rate, 16) : 1;
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvdec->dev, rate, 0);
+ 		rate += margin;
+--- a/nvidia-oot/drivers/gpu/drm/tegra/ofa.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/ofa.c
+@@ -166,6 +166,14 @@
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	/*
++	 * clk_round_rate(min_rate + 1) is the next step up on BPMP-managed clocks
++	 * (Orin), but plain divider clocks (Tegra210) round it back down to
++	 * min_rate: a zero margin would loop here forever.
++	 */
++	if (margin == 0)
++		margin = max_rate > min_rate ? DIV_ROUND_UP(max_rate - min_rate, 16) : 1;
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(ofa->dev, rate, 0);
+ 		rate += margin;

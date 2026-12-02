@@ -1,0 +1,13 @@
+[Unit]
+Description=GPU (nvgpu, podgov) and RAM clock for the mainline (*-nano) kernel
+Documentation=file:///usr/local/sbin/nano-mainline-gpu
+After=nano-mainline-display.service systemd-udev-settle.service
+Requires=nano-mainline-display.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nano-mainline-gpu
+
+[Install]
+WantedBy=graphical.target

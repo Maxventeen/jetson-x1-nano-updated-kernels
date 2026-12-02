@@ -1,0 +1,13 @@
+# Mainline (r36 nvgpu) GPU device nodes, /dev/nvgpu/igpu0/*: give the video group access, as
+# L4T's own rules do for the legacy /dev/nvhost-*-gpu nodes. Without this only root can use the
+# GPU, so a desktop session (which runs as the user) falls back to software rendering.
+# These subsystems do not exist on stock 4.9, where the rule never matches.
+SUBSYSTEM=="nvidia-gpu-v2", GROUP="video", MODE="0660"
+SUBSYSTEM=="nvidia-gpu-v2-power", GROUP="video", MODE="0660"
+# Debugger and profiler nodes: debug group only, as stock does for /dev/nvhost-{dbg,ctxsw,prof}-gpu.
+SUBSYSTEM=="nvidia-gpu-v2", KERNEL=="dbg|ctxsw|prof|prof-ctx|prof-dev", GROUP="debug"
+# NVIDIA's r36 multimedia stack (nvv4l2decoder/encoder, libv4l2 plugin) opens /dev/v4l2-nvdec and
+# /dev/v4l2-nvenc: dummy nodes (1,3, like /dev/null) that r36's own rules create when the engine
+# driver binds (Orin: 15480000.nvdec). Same here for the Nano's NVDEC/NVENC (mainline only).
+KERNEL=="54480000.nvdec", DRIVER=="tegra-nvdec", ACTION=="bind", RUN+="/bin/mknod -m 666 /dev/v4l2-nvdec c 1 3"
+KERNEL=="544c0000.nvenc", DRIVER=="tegra-nvenc", ACTION=="bind", RUN+="/bin/mknod -m 666 /dev/v4l2-nvenc c 1 3"

@@ -1,0 +1,37 @@
+From: Nano port
+Subject: nvgpu: gm20b (mainline): snap devfreq targets to the DVFS operating points
+
+On mainline, gk20a_round_clk_rate() rounds through gpcclk, which accepts
+almost any rate, so a governor's linear estimate (simple_ondemand, podgov)
+is programmed as is: 95.5 MHz, 175.5 MHz, ... Those rates are not in the
+devfreq table, so devfreq's transition statistics fail on every change
+("Couldn't update frequency transition information", hundreds per minute),
+and the clock runs between the operating points patch 0014 defines. Round
+up to the next table entry instead (clamped to the highest).
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
+@@ -1305,7 +1305,22 @@
+ 		return rate;
+ 
+ #if !defined(CONFIG_TEGRA_DVFS)
+-	/* mainline: tegra_clk is nvgpu's gpcclk itself (its parent is pllg_ref) */
++	/*
++	 * mainline: tegra_clk is nvgpu's gpcclk itself (its parent is pllg_ref).
++	 * gpcclk takes almost any rate, but governors ask for arbitrary ones
++	 * (simple_ondemand scales linearly), so snap to the devfreq table: the
++	 * DVFS operating points. Off-table rates also break devfreq's transition
++	 * statistics ("Couldn't update frequency transition information").
++	 */
++	if (g->scale_profile && g->scale_profile->devfreq_profile.freq_table &&
++	    g->scale_profile->devfreq_profile.max_state) {
++		const unsigned long *t = g->scale_profile->devfreq_profile.freq_table;
++		unsigned int i, n = g->scale_profile->devfreq_profile.max_state;
++
++		for (i = 0; i + 1 < n && t[i] < rate; i++)
++			;
++		rate = t[i];
++	}
+ 	return clk_round_rate(g->clk.tegra_clk, rate);
+ #else
+ 	return clk_round_rate(clk_get_parent(g->clk.tegra_clk), rate);

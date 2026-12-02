@@ -1,0 +1,114 @@
+From: Nano port
+Subject: [PATCH] drm/tegra: submit: rewrite Tegra186+ INCR_SYNCPT encoding for old host1x
+
+NVIDIA's r36 userspace (libnvvideo etc., built for Tegra234) ends each job
+with INCR_SYNCPT encoded as host1x does from Tegra186 on: condition in bits
+15:10, 10-bit syncpoint index in bits 9:0 (OP_DONE on syncpoint 9 = 0x409).
+host1x up to Tegra210 reads condition 15:8, index 7:0, so the write arrives as
+the nonexistent condition 4. NVDEC completes the work, the syncpoint never
+increments, and every job times out. Stock L4T 32.7.6 (r32 userspace) ends
+the same Tegra210 NVDEC job with 0x10e: OP_DONE (1) on syncpoint 14.
+
+On host1x up to Tegra210, walk each gather's opcodes and rewrite writes to
+register 0 (INCR_SYNCPT) whose bits 15:10 are set and bits 9:8 clear into
+the old layout. Writes this matches are already broken on these SoCs.
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/submit.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/submit.c
+@@ -11,6 +11,7 @@
+ #include <linux/kref.h>
+ #include <linux/list.h>
+ #include <linux/nospec.h>
++#include <linux/of.h>
+ #include <linux/overflow.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/scatterlist.h>
+@@ -373,6 +374,78 @@
+ 	return 0;
+ }
+ 
++/*
++ * NVIDIA's r36 userspace (built for Tegra234) encodes INCR_SYNCPT the way host1x does from
++ * Tegra186 on: condition in bits 15:10, 10-bit syncpoint index in bits 9:0. host1x up to
++ * Tegra210 reads condition 15:8 and index 7:0, so r36's "OP_DONE on syncpoint 9" (0x409)
++ * arrives as the nonexistent condition 4: the engine finishes and the syncpoint never
++ * increments, and every job times out. Rewrite such writes to the old layout. On these SoCs
++ * bits 15:10 are only set by an invalid condition, and bits 9:8 would need a syncpoint id
++ * above 255 (Tegra210 has 192), so the old-layout writes this matches are already broken.
++ */
++static bool submit_legacy_incr_syncpt(struct tegra_drm_context *context)
++{
++	struct device_node *np = context->client->base.dev->parent->of_node;
++
++	return of_device_is_compatible(np, "nvidia,tegra210-host1x") ||
++	       of_device_is_compatible(np, "nvidia,tegra124-host1x") ||
++	       of_device_is_compatible(np, "nvidia,tegra114-host1x") ||
++	       of_device_is_compatible(np, "nvidia,tegra30-host1x") ||
++	       of_device_is_compatible(np, "nvidia,tegra20-host1x");
++}
++
++static void submit_fix_incr_syncpt(u32 reg, u32 *data, u32 shift)
++{
++	u32 v = (*data >> shift) & 0xffff;
++
++	if (reg != 0 || !(v & 0xfc00) || (v & 0x300))
++		return;
++
++	v = (((v >> 10) & 0x3f) << 8) | (v & 0xff);
++	*data = (*data & ~(0xffffu << shift)) | (v << shift);
++}
++
++static void submit_fixup_legacy_incr_syncpt(u32 *words, u32 count)
++{
++	u32 i = 0, k, offset;
++
++	while (i < count) {
++		u32 w = words[i++];
++
++		offset = (w >> 16) & 0xfff;
++
++		switch (w >> 28) {
++		case 0:	/* SETCL: offset, class, mask; one data word per mask bit */
++		case 3:	/* MASK: offset, 16-bit mask; one data word per mask bit */
++			for (k = 0; k < ((w >> 28) ? 16 : 6) && i <= count; k++) {
++				if (!(w & BIT(k)))
++					continue;
++				if (i >= count)
++					return;
++				submit_fix_incr_syncpt(offset + k, &words[i++], 0);
++			}
++			break;
++		case 1:	/* INCR */
++		case 2:	/* NONINCR */
++			for (k = 0; k < (w & 0xffff); k++) {
++				if (i >= count)
++					return;
++				submit_fix_incr_syncpt((w >> 28) == 1 ? offset + k : offset,
++						       &words[i++], 0);
++			}
++			break;
++		case 4:	/* IMM: 16-bit data in the opcode word */
++			submit_fix_incr_syncpt(offset, &words[i - 1], 0);
++			break;
++		case 5:	/* RESTART */
++		case 14:	/* EXTEND (mlock acquire/release) */
++			break;
++		default:	/* GATHER or newer opcodes: stop rather than misparse */
++			return;
++		}
++	}
++}
++
+ static int submit_job_add_gather(struct host1x_job *job, struct tegra_drm_context *context,
+ 				 struct drm_tegra_submit_cmd_gather_uptr *cmd,
+ 				 struct gather_bo *bo, u32 *offset,
+@@ -402,6 +475,9 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (submit_legacy_incr_syncpt(context))
++		submit_fixup_legacy_incr_syncpt(bo->gather_data + *offset, cmd->words);
++
+ 	if (tegra_drm_fw_validate(context->client, bo->gather_data, *offset,
+ 				  cmd->words, job_data, class)) {
+ 		SUBMIT_ERR(context, "job was rejected by firewall");

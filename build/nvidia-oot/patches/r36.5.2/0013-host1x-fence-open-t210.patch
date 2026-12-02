@@ -1,0 +1,61 @@
+From: Nano port
+Subject: host1x-fence: open on Tegra210; single cdev_add; real module_exit; devnode NULL mode
+
+--- a/nvidia-oot/drivers/gpu/host1x-fence/dev.c
++++ b/nvidia-oot/drivers/gpu/host1x-fence/dev.c
+@@ -32,6 +32,8 @@
+ 	struct device_node *np;
+ 
+ 	static const struct of_device_id host1x_match[] = {
++		/* Tegra210 (host1x05): the fence ioctls only use the generic syncpoint API */
++		{ .compatible = "nvidia,tegra210-host1x", },
+ 		{ .compatible = "nvidia,tegra186-host1x", },
+ 		{ .compatible = "nvidia,tegra194-host1x", },
+ 		{ .compatible = "nvidia,tegra234-host1x", },
+@@ -449,7 +451,9 @@
+ static char *host1x_fence_devnode(struct device *dev, umode_t *mode)
+ #endif
+ {
+-	*mode = 0666;
++	/* mode is NULL when the node is being removed (devtmpfs_delete_node) */
++	if (mode)
++		*mode = 0666;
+ 	return NULL;
+ }
+ 
+@@ -485,7 +489,12 @@
+ 		goto del_cdev;
+ 	}
+ 
+-	cdev_add(&uapi->cdev, dev_num, 1);
++	/*
++	 * (A second cdev_add() of the same cdev used to follow here: it maps the
++	 * device number twice. With the old empty module_exit, the cdev also
++	 * outlived the module on rmmod; the next open() oopsed in chrdev_open()
++	 * holding cdev_lock, which froze every char-device open on the system.)
++	 */
+ 
+ 	uapi->dev_num = dev_num;
+ 
+@@ -513,10 +522,21 @@
+ }
+ module_init(tegra_host1x_init);
+ 
++static void host1x_uapi_deinit(struct host1x_uapi *uapi)
++{
++	device_destroy(uapi->class, uapi->dev_num);
++	cdev_del(&uapi->cdev);
++	class_destroy(uapi->class);
++	unregister_chrdev_region(uapi->dev_num, 1);
++}
++
+ static void __exit tegra_host1x_exit(void)
+ {
++	host1x_uapi_deinit(&uapi_data);
+ }
+ module_exit(tegra_host1x_exit);
+ 
++
++
+ MODULE_DESCRIPTION("Host1x fence UAPI");
+ MODULE_LICENSE("GPL");

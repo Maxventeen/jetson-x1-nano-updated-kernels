@@ -1,0 +1,139 @@
+From: Nano port
+Subject: [PATCH] drm/tegra: dp: retry link training before downgrading; sor: retrain if the link cannot carry the mode
+
+On one boot of the Jetson Nano, channel equalization at HBR lost clock
+recovery once (the sink was still waking up). drm_dp_link_train_full()
+downgraded straight to RBR on the same lanes, which cannot carry
+1280x1024@60, so tegra_sor_compute_config() failed with -ERANGE and the
+monitor showed "no signal". Later modesets with the same mode never retrained,
+so the display stayed dark until a reboot.
+
+dp.c: retry a failed clock recovery or channel equalization at the same
+rate twice before downgrading, restarting each attempt from the lowest drive
+settings (the downgrade path never reset the training state).
+sor.c: if the trained link cannot carry the mode, choose the link again and
+retrain (up to three attempts) instead of applying a rejected configuration.
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/dp.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/dp.c
+@@ -745,9 +745,19 @@
+ 
+ static int drm_dp_link_train_full(struct drm_dp_link *link)
+ {
++	/*
++	 * Nano port: retry a failed training at the same rate before downgrading.
++	 * A sink that is still waking up can lose clock recovery during channel
++	 * equalization once; the old code then dropped straight to a lower rate,
++	 * which may not carry the mode (tegra-sor: "failed to compute
++	 * configuration: -34", no picture). Every attempt restarts from the
++	 * lowest drive settings.
++	 */
++	unsigned int tries = 0;
+ 	int err;
+ 
+ retry:
++	drm_dp_link_train_init(&link->train);
+ 	DRM_DEBUG_KMS("full-training link: %u lane%s at %u MHz\n",
+ 		      link->lanes, (link->lanes > 1) ? "s" : "",
+ 		      link->rate / 100);
+@@ -765,7 +775,13 @@
+ 	}
+ 
+ 	if (!link->train.clock_recovered) {
++		if (++tries < 3) {
++			DRM_ERROR("clock recovery failed, retrying\n");
++			goto retry;
++		}
++
+ 		DRM_ERROR("clock recovery failed, downgrading link\n");
++		tries = 0;
+ 
+ 		err = drm_dp_link_downgrade(link);
+ 		if (err < 0)
+@@ -783,7 +799,13 @@
+ 	}
+ 
+ 	if (!link->train.channel_equalized) {
++		if (++tries < 3) {
++			DRM_ERROR("channel equalization failed, retrying\n");
++			goto retry;
++		}
++
+ 		DRM_ERROR("channel equalization failed, downgrading link\n");
++		tries = 0;
+ 
+ 		err = drm_dp_link_downgrade(link);
+ 		if (err < 0)
+--- a/nvidia-oot/drivers/gpu/drm/tegra/sor.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/sor.c
+@@ -5,6 +5,7 @@
+ 
+ #include <nvidia/conftest.h>
+ 
++#include <linux/delay.h>
+ #include <linux/clk.h>
+ #include <linux/version.h>
+ #include <linux/clk-provider.h>
+@@ -2798,6 +2799,7 @@
+ 
+ static void tegra_sor_dp_enable(struct drm_encoder *encoder)
+ {
++	unsigned int attempt;
+ 	struct tegra_output *output = encoder_to_output(encoder);
+ 	struct tegra_dc *dc = to_tegra_dc(encoder->crtc);
+ 	struct tegra_sor *sor = to_sor(output);
+@@ -2958,23 +2960,41 @@
+ 
+ 	tegra_sor_dp_term_calibrate(sor);
+ 
+-	err = drm_dp_link_train(&sor->link);
+-	if (err < 0)
+-		dev_err(sor->dev, "link training failed: %d\n", err);
+-	else
+-		dev_dbg(sor->dev, "link training succeeded\n");
++	/*
++	 * Nano port: if training ends on a link that cannot carry the mode
++	 * (it downgraded), choose the link again and retrain rather than
++	 * driving the display with a configuration it rejected (no picture
++	 * until the next full modeset, which same-mode modesets never do).
++	 */
++	for (attempt = 0; attempt < 3; attempt++) {
++		if (attempt) {
++			dev_warn(sor->dev, "retraining DP link (attempt %u)\n", attempt + 1);
++			msleep(100);
++			err = drm_dp_link_choose(&sor->link, mode, info);
++			if (err < 0)
++				dev_err(sor->dev, "failed to choose link: %d\n", err);
++		}
+ 
+-	err = drm_dp_link_power_up(sor->aux, &sor->link);
+-	if (err < 0)
+-		dev_err(sor->dev, "failed to power up DP link: %d\n", err);
++		err = drm_dp_link_train(&sor->link);
++		if (err < 0)
++			dev_err(sor->dev, "link training failed: %d\n", err);
++		else
++			dev_dbg(sor->dev, "link training succeeded\n");
++
++		err = drm_dp_link_power_up(sor->aux, &sor->link);
++		if (err < 0)
++			dev_err(sor->dev, "failed to power up DP link: %d\n", err);
+ 
+-	/* compute configuration */
+-	memset(&config, 0, sizeof(config));
+-	config.bits_per_pixel = state->bpc * 3;
++		/* compute configuration */
++		memset(&config, 0, sizeof(config));
++		config.bits_per_pixel = state->bpc * 3;
++
++		err = tegra_sor_compute_config(sor, mode, &config, &sor->link);
++		if (err >= 0)
++			break;
+ 
+-	err = tegra_sor_compute_config(sor, mode, &config, &sor->link);
+-	if (err < 0)
+ 		dev_err(sor->dev, "failed to compute configuration: %d\n", err);
++	}
+ 
+ 	tegra_sor_apply_config(sor, &config);
+ 	tegra_sor_mode_set(sor, mode, state);
