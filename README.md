@@ -115,6 +115,7 @@ pc/make-native-image.sh         # → ~/nano-build/jetson-nano-native.img (about
 | `--no-clock-caps` | caps on: CPU 1224 MHz, GPU 614.4 MHz, for a 3 A supply. Use this only with a 4 A supply |
 | `--no-desktop` | desktop on. Headless: CUDA, SSH and video decode, no GNOME |
 | `--no-firefox` | Firefox (Mozilla's .deb) on |
+| `--no-extra-repos` | extra package sources on: Flathub, Docker, Node.js and more (see [Optional extras](#4-optional-extras)). Only the sources are added, nothing is installed from them |
 | `--set-password` | ask for the password again on a rebuild |
 
 Steps that finished are skipped on a rerun, so changing an option and rerunning only redoes the settings. To start over, delete `~/nano-build/native` and `~/nano-build/native.stamps`.
@@ -139,7 +140,21 @@ nvcc --version            # CUDA 12.6
 
 ### 4. Optional extras
 
-- **Flathub:** `flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo` (apps use software rendering).
+- **Extra package sources.** The image comes with these sources set up, but nothing is installed from them. Install what you want:
+
+  | Source | Install with |
+  |---|---|
+  | Flathub (apps use software rendering) | `flatpak install flathub org.videolan.VLC`, or GNOME Software |
+  | Ubuntu multiverse and jammy-backports | `sudo apt install unrar` etc. |
+  | Docker | `sudo apt install docker-ce docker-ce-cli containerd.io docker-compose-plugin`, then `sudo usermod -aG docker $USER` |
+  | Kitware (current CMake) | `sudo apt install cmake` |
+  | deadsnakes (Python 3.11 and newer) | `sudo apt install python3.13 python3.13-venv` (the system Python stays 3.10) |
+  | NodeSource (Node.js 26 LTS) | `sudo apt install nodejs` |
+  | git-core PPA (latest git) | comes with the next update |
+  | Tailscale | `sudo apt install tailscale`, then `sudo tailscale up` |
+  | VS Code | `sudo apt install code` |
+
+  A card built without them, or with `--no-extra-repos`, can add them later: `sudo bash nano/add-extra-repos.sh` from a copy of this repository on the Nano, or only some, e.g. `... add-extra-repos.sh docker nodejs`. Skip `nvidia-jetpack`, `nvidia-l4t-*`, TensorRT, cuDNN, VPI and `nvidia-container-toolkit` from NVIDIA's r36.5 source: they are built for Orin, and some L4T packages change the boot setup. From that source, use only the CUDA 12.6 packages (`cuda-*-12-6`, `libcublas-dev-12-6`, ...). Also avoid Mesa PPAs (kisak, oibaf): they replace the GBM library the desktop depends on.
 - **Moonlight:** build it on the PC as in [dual-boot step 6](#6-optional-moonlight-game-streaming). On the Nano, install its runtime libraries with `sudo apt install --no-install-recommends` and the same package list as there. Then, on the PC, run `pc/push-moonlight.sh --native nano@jetson-nano.local`.
 - **Clock caps:** `/etc/default/nano-mainline-limits` (CPU) and `/etc/default/nano-mainline-gpu` (GPU). Delete both for no caps.
 
@@ -257,6 +272,8 @@ In a terminal **inside the GNOME 42 desktop**, as your user (adds Flathub; apps 
 ```bash
 sh ~/jetson-x1-nano-updated-kernels/nano/setup-flatpak.sh
 ```
+
+Optional: `sudo bash ~/jetson-x1-nano-updated-kernels/nano/add-extra-repos.sh` over SSH or from the 18.04 desktop (not inside GNOME 42, where `sudo` goes through PackageKit) adds the native card's [extra package sources](#4-optional-extras) to the 22.04 tree. Only the desktop apps are useful there; Docker and Tailscale need 22.04 running natively.
 
 ### 6. Optional: Moonlight game streaming
 

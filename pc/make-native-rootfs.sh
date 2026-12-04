@@ -21,6 +21,9 @@
 #     --no-clock-caps      no CPU/GPU clock caps (only with a 5 V 4 A supply)
 #     --no-desktop         headless: no GNOME, gdm or Firefox (CUDA, SSH and video decode stay)
 #     --no-firefox
+#     --no-extra-repos     leave out the extra package sources of nano/add-extra-repos.sh (Flathub,
+#                          multiverse/backports, Docker, Kitware, deadsnakes, Node.js, git, Tailscale,
+#                          VS Code: sources only, nothing from them is installed)
 #
 # NATIVE_ROOT: the tree (default ~/nano-build/native). Downloads are cached in ~/nano-build/downloads.
 # Each step leaves a stamp in $NATIVE_ROOT.stamps, so a rerun resumes after the last finished
@@ -42,7 +45,7 @@ BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release
 
 die() { echo "!! $*" >&2; exit 1; }
 USERNAME=nano; PWHASH=; HOST=jetson-nano; TZONE=; MAC=; KBUNDLE=; OBUNDLE=
-CAPS=1; DESKTOP=1; FIREFOX=1; SETPW=0
+CAPS=1; DESKTOP=1; FIREFOX=1; EXTRA=1; SETPW=0
 while (($#)); do
   case $1 in
     --user) USERNAME=${2:-}; shift 2 ;;
@@ -56,6 +59,7 @@ while (($#)); do
     --no-clock-caps) CAPS=0; shift ;;
     --no-desktop) DESKTOP=0; FIREFOX=0; shift ;;
     --no-firefox) FIREFOX=0; shift ;;
+    --no-extra-repos) EXTRA=0; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
@@ -212,6 +216,11 @@ if [[ $FIREFOX == 1 ]] && step firefox; then
   bash "$REPO/nano/add-mozilla-repo.sh"
   apt_in firefox
   done_ firefox
+fi
+
+if [[ $EXTRA == 1 ]] && step extra-repos; then
+  bash "$REPO/nano/add-extra-repos.sh"
+  done_ extra-repos
 fi
 
 if step kernel; then
