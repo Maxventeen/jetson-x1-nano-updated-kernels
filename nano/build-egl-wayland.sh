@@ -9,8 +9,10 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 JAMMY_SH=${JAMMY_SH:-$HERE/jammy.sh}
-[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
-J=/opt/jammy
+# JAMMY_ROOT: build in another 22.04 tree instead of /opt/jammy (the native image build on the
+# PC passes its root and runs rootless, with JAMMY_SH=pc/jammy-pc.sh and JAMMY_PC=<root>).
+[[ $EUID -eq 0 || -n ${JAMMY_ROOT:-} ]] || { echo "run with sudo" >&2; exit 1; }
+J=${JAMMY_ROOT:-/opt/jammy}
 V=1.1.13
 SHA=667561d794561d55d85b1273b2fe4def3f360e0ad27833d099e4f100f2244e48
 SRC=$J/root/src

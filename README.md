@@ -1,15 +1,25 @@
 # Jetson Nano on mainline Linux 6.12: CUDA 12.6, GNOME 42, hardware video
 
-Runs the original **Jetson Nano 4GB developer kit** on **mainline Linux 6.12.119**. NVIDIA's last release for it is kernel 4.9, Ubuntu 18.04 and CUDA 10.2. The GPU keeps working: NVIDIA's JetPack 6 (r36.5.2) drivers, patched to support the Nano's Tegra X1 again, run on top of the mainline kernel. On top of that come an **Ubuntu 22.04 desktop (GNOME 42)**, **CUDA 12.6**, NVIDIA OpenGL/Vulkan, **hardware video decode**, and **Moonlight game streaming** at 1080p60.
+Runs the original **Jetson Nano 4GB developer kit** on **mainline Linux 6.12.119**. NVIDIA's last release for it is kernel 4.9, Ubuntu 18.04 and CUDA 10.2. The GPU keeps working: NVIDIA's JetPack 6 (r36.5.2) drivers, patched to support the Nano's Tegra X1 again, run on top of the mainline kernel. On top of that come an **Ubuntu 22.04 desktop (GNOME 42)**, **CUDA 12.6**, NVIDIA OpenGL/Vulkan, **hardware video decode**
 
-> **Status: working, experimental.** Tested on one board (B01 carrier, DisplayPort monitor). The stock NVIDIA system stays on the card and stays the default boot, so you can always go back.
+> **Status: working, experimental.** Tested on one board (B01 carrier, DisplayPort monitor).
+
+There are two ways to install it:
+
+| | Native Ubuntu 22.04 card | Dual-boot with NVIDIA's stock system |
+|---|---|---|
+| On the card | Ubuntu 22.04 and Linux 6.12 only | stock Ubuntu 18.04 + kernel 4.9, with Linux 6.12 and a 22.04 desktop added |
+| How | build an image on a Linux PC, flash it | flash NVIDIA's image, then install on the Nano |
+| Desktop | normal Ubuntu 22.04 GNOME (gdm login screen) | GNOME 42 started from a 22.04 tree in `/opt/jammy` |
+| Status | **new: booted on a board**: GNOME on NVIDIA GL, first boot, Ubuntu updates checked; less mileage than dual-boot | **tested**: everything in "What works" was measured on it |
 
 ## Contents
 
 - [What works](#what-works)
 - [How it fits on the card](#how-it-fits-on-the-card)
 - [What you need](#what-you-need)
-- [Install](#install)
+- [Install: native Ubuntu 22.04 card](#install-native-ubuntu-2204-card)
+- [Install: dual-boot with the stock system](#install-dual-boot-with-the-stock-system)
 - [Day-to-day use](#day-to-day-use)
 - [Recovery](#recovery)
 - [Building from source](#building-from-source)
@@ -46,11 +56,15 @@ Runs the original **Jetson Nano 4GB developer kit** on **mainline Linux 6.12.119
 
 ### Not working / not done
 
-NVENC (hardware encode), CSI camera, HDMI (untested, DisplayPort only), Wi-Fi/Bluetooth/suspend (untested), 10-bit HEVC, Snaps, Google Chrome (no ARM64 Linux build). A few stock L4T services fail harmlessly on mainline (`nvargus-daemon`, `nvphs`, ...).
+NVENC (hardware encode), CSI camera, HDMI (untested, DisplayPort only), Wi-Fi/Bluetooth/suspend (untested), 10-bit HEVC, Snaps, Google Chrome (no ARM64 Linux build). On the dual-boot card a few stock L4T services fail harmlessly on mainline (`nvargus-daemon`, `nvphs`, ...).
 
 ## How it fits on the card
 
-You start from NVIDIA's stock SD card image and add three things. The stock system is never replaced:
+The Nano's bootloader lives in flash on the module. It reads `/boot/extlinux/extlinux.conf` from the card's first partition (`APP`) and boots what that lists. Nothing else on the card is needed to boot.
+
+**Native card:** `APP` holds a normal Ubuntu 22.04 system with Linux 6.12, NVIDIA's drivers in `/opt/nano-oot`, and NVIDIA's r36.5.2 libraries (GL, Vulkan, CUDA 12.6, video) installed system-wide. Boot services load the drivers before the gdm login screen starts.
+
+**Dual-boot card:** you start from NVIDIA's stock SD card image and add three things. The stock system is never replaced:
 
 ```
 SD card (one ext4 partition)
@@ -69,9 +83,67 @@ On a mainline boot, the 18.04 system's systemd loads the drivers and then starts
 - **Power:** a 5 V **4 A** barrel supply with the J48 jumper fitted. A 3 A supply works with the clock caps in step 3, but has powered the board off.
 - **microSD card, 64 GB** or larger. The finished card uses about 25 GB.
 - **DisplayPort monitor** (HDMI is untested), **Ethernet**, keyboard and mouse.
-- A PC to flash the card and to SSH into the Nano. Building from source and building Moonlight need a Linux x86_64 PC.
+- A PC to flash the card and to SSH into the Nano. Building the native image, building from source and building Moonlight need a Linux x86_64 PC (native image: about 15 GB free).
 
-## Install
+## Install: native Ubuntu 22.04 card
+
+> **New.** Booted on a board: the GNOME desktop runs on NVIDIA's GL, the first boot fills the card, and Ubuntu's own updates install cleanly. It has had less use than the dual-boot method below, which is the fallback if something doesn't work.
+
+**The board's bootloader must be from JetPack 4.6 (L4T 32.7).** It lives in flash on the module, not on the card. A board that has run an updated JetPack 4.6 card already has it. If you're not sure, do step 1 of the dual-boot method once (flash NVIDIA's image, boot it, `sudo apt full-upgrade`, reboot), then come back here.
+
+### 1. Build the image (on a Linux PC)
+
+Everything runs as your normal user, with no `sudo` except for installing qemu. Arm64 programs run under qemu. It takes about 20 minutes, mostly downloads.
+
+```bash
+sudo pacman -S qemu-user-static qemu-user-static-binfmt      # Arch/Manjaro
+# sudo apt install qemu-user-static binfmt-support           # Debian/Ubuntu
+git clone https://github.com/Maxventeen/jetson-x1-nano-updated-kernels.git
+cd jetson-x1-nano-updated-kernels
+pc/make-native-rootfs.sh        # asks for the password of the user "nano"
+pc/make-native-image.sh         # → ~/nano-build/jetson-nano-native.img (about 4.2 GB)
+```
+
+`make-native-rootfs.sh` downloads the kernel and driver bundles from this repository's Releases page, or uses the ones you pass with `--kernel`/`--oot` (see [Building from source](#building-from-source)). Options:
+
+| Option | Default |
+|---|---|
+| `--user NAME` | `nano` |
+| `--hostname NAME` | `jetson-nano` |
+| `--timezone ZONE` | the PC's time zone |
+| `--mac XX:XX:XX:XX:XX:XX` | the board's MAC from the bootloader, or a stable generated one. To keep your stock system's address, run `cat /sys/class/net/eth0/address` on it and pass that |
+| `--no-clock-caps` | caps on: CPU 1224 MHz, GPU 614.4 MHz, for a 3 A supply. Use this only with a 4 A supply |
+| `--no-desktop` | desktop on. Headless: CUDA, SSH and video decode, no GNOME |
+| `--no-firefox` | Firefox (Mozilla's .deb) on |
+| `--set-password` | ask for the password again on a rebuild |
+
+Steps that finished are skipped on a rerun, so changing an option and rerunning only redoes the settings. To start over, delete `~/nano-build/native` and `~/nano-build/native.stamps`.
+
+### 2. Flash it
+
+With [balenaEtcher](https://etcher.balena.io/), or on Linux (replace `/dev/sdX` with your card; `lsblk` shows it, and everything on it is erased):
+```bash
+sudo dd if=~/nano-build/jetson-nano-native.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+### 3. First boot
+
+Put the card in the Nano with the monitor and Ethernet connected, and power it on. The first boot takes a minute longer. It grows the partition to fill the card, creates SSH keys and a 2 GB swapfile, and sets the Ethernet MAC. Then the Ubuntu login screen appears: log in as `nano`.
+
+Over the network: `ssh nano@jetson-nano.local`, or use the address your router shows. Check the GPU driver:
+```bash
+uname -r                  # 6.12.119-nano
+ls /dev/nvgpu/igpu0/      # the GPU driver is up
+nvcc --version            # CUDA 12.6
+```
+
+### 4. Optional extras
+
+- **Flathub:** `flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo` (apps use software rendering).
+- **Moonlight:** build it on the PC as in [dual-boot step 6](#6-optional-moonlight-game-streaming). On the Nano, install its runtime libraries with `sudo apt install --no-install-recommends` and the same package list as there. Then, on the PC, run `pc/push-moonlight.sh --native nano@jetson-nano.local`.
+- **Clock caps:** `/etc/default/nano-mainline-limits` (CPU) and `/etc/default/nano-mainline-gpu` (GPU). Delete both for no caps.
+
+## Install: dual-boot with the stock system
 
 Commands marked **On the Nano** run on the Nano, over SSH or in a terminal there. Steps 1–3 run on the stock system.
 
@@ -94,21 +166,21 @@ Commands marked **On the Nano** run on the Nano, over SSH or in a terminal there
 
 ### 2. Get this repository and the kernel bundles
 
-**On the Nano** (replace `<github-user>` with this repository's owner):
+**On the Nano:**
 ```bash
-git clone https://github.com/<github-user>/jetson-nano-mainline.git ~/jetson-nano-mainline
-cd ~/jetson-nano-mainline
-R=https://github.com/<github-user>/jetson-nano-mainline/releases/latest/download
+git clone https://github.com/Maxventeen/jetson-x1-nano-updated-kernels.git ~/jetson-x1-nano-updated-kernels
+cd ~/jetson-x1-nano-updated-kernels
+R=https://github.com/Maxventeen/jetson-x1-nano-updated-kernels/releases/latest/download
 for f in nano-6.12.119-nano.tar.gz nano-oot-r36.5.2-6.12.119-nano.tar.gz; do
   curl -fLO "$R/$f" && curl -fLO "$R/$f.sha256"
 done
 sha256sum -c nano-6.12.119-nano.tar.gz.sha256 nano-oot-r36.5.2-6.12.119-nano.tar.gz.sha256
 ```
-To build the bundles yourself instead, see [Building from source](#building-from-source), then copy the two `.tar.gz` files and their `.sha256` files to `~/jetson-nano-mainline` on the Nano.
+To build the bundles yourself instead, see [Building from source](#building-from-source), then copy the two `.tar.gz` files and their `.sha256` files to `~/jetson-x1-nano-updated-kernels` on the Nano.
 
 ### 3. Install the kernel and drivers, then test boot
 
-**On the Nano**, in `~/jetson-nano-mainline`:
+**On the Nano**, in `~/jetson-x1-nano-updated-kernels`:
 ```bash
 # Kernel, modules and device tree (adds a "mainline" boot entry; stock stays the default).
 # The in-tree host1x/tegra-drm are blacklisted so NVIDIA's drivers can take over.
@@ -135,7 +207,7 @@ SSH comes back on the same address; `uname -r` should print `6.12.119-nano`. If 
 
 ### 4. Install Ubuntu 22.04 and the GNOME 42 desktop
 
-This takes a while; `/opt/jammy` ends up around 9 GB. **On the Nano** (either kernel), in `~/jetson-nano-mainline`:
+This takes a while; `/opt/jammy` ends up around 9 GB. **On the Nano** (either kernel), in `~/jetson-x1-nano-updated-kernels`:
 
 ```bash
 # Ubuntu 22.04 base, CUDA 12.6 and NVIDIA's r36.5.2 core libraries in /opt/jammy
@@ -183,7 +255,7 @@ sudo bash nano/add-mozilla-repo.sh    # then, in a desktop terminal: sudo apt in
 ```
 In a terminal **inside the GNOME 42 desktop**, as your user (adds Flathub; apps use software rendering):
 ```bash
-sh ~/jetson-nano-mainline/nano/setup-flatpak.sh
+sh ~/jetson-x1-nano-updated-kernels/nano/setup-flatpak.sh
 ```
 
 ### 6. Optional: Moonlight game streaming
@@ -216,6 +288,10 @@ Moonlight appears in the app grid. Add your PC running [Sunshine](https://github
 
 ## Day-to-day use
 
+**Native card:** it's an ordinary Ubuntu 22.04 system. Use `sudo apt` and GNOME Software, and Settings for users, network and displays. Don't install Ubuntu's own kernel packages: the board boots only the kernel listed in `/boot/extlinux/extlinux.conf`.
+
+**Dual-boot card:**
+
 - **Boot mainline once:** `sudo ~/nano-mainline/nano/trial-boot.sh --reboot`. The next reboot is stock again.
 - **Make mainline the default:**
   ```bash
@@ -225,7 +301,7 @@ Moonlight appears in the app grid. Add your PC running [Sunshine](https://github
 - **Turn off the GNOME 42 desktop on mainline:** `sudo rm /etc/nano-gnome42.enable`. Stock always gets its own 18.04 desktop.
 - **Install software:** GNOME Software, or `sudo apt install ...` in a desktop terminal (22.04 packages).
 
-### Known issues
+### Known issues (dual-boot card)
 
 - If mainline dies before it reaches userspace, every boot keeps going to mainline until you fix the card from a PC (see [Recovery](#recovery)).
 - One boot hung while the GPU driver loaded; a power cycle fixed it.
@@ -233,7 +309,9 @@ Moonlight appears in the app grid. Add your PC running [Sunshine](https://github
 
 ## Recovery
 
-If a mainline boot never comes back, power off and put the card in a Linux PC. Find it with `lsblk`, then run, from a clone of this repository:
+**Native card:** if it doesn't boot, put the card in a Linux PC and mount its partition. You can fix `/boot/extlinux/extlinux.conf` there (for example, add kernel arguments to the `APPEND` line), and read the failed boot's log with `journalctl -D <mountpoint>/var/log/journal -b -1`. Or flash the image again.
+
+**Dual-boot card:** if a mainline boot never comes back, power off and put the card in a Linux PC. Find it with `lsblk`, then run, from a clone of this repository:
 ```bash
 sudo pc/recover-sd.sh /dev/sdX                          # boot entry back to stock
 sudo pc/recover-sd.sh /dev/sdX --restore-dtb <suffix>   # also restore a saved device tree
@@ -266,8 +344,8 @@ scripts/03-package-oot.sh
 
 | Folder | What | Runs on |
 |---|---|---|
-| `nano/` | install scripts, services and helpers for the board | the Nano |
-| `pc/` | recovery, netconsole listener, Moonlight build tree and push | the PC |
+| `nano/` | install scripts, services and helpers for the board; `nano/native/` holds the native card's extra files (first-boot setup, gdm and GNOME Shell GPU settings) | the Nano |
+| `pc/` | native image build (`make-native-rootfs.sh`, `make-native-image.sh`), recovery, netconsole listener, Moonlight build tree and push | the PC |
 | `build/kernel/` | kernel build: scripts, config fragment, device tree, 3 kernel patches, and the scripts bundled into the kernel tarball (`nano/`: install, trial boot, clock caps) | the PC |
 | `build/nvidia-oot/` | NVIDIA driver build: scripts and 26 patches that bring Tegra210 back to the r36.5.2 drivers | the PC |
 | `build/moonlight/` | Moonlight + FFmpeg (NVDEC) build script and a jetson-ffmpeg patch | PC or Nano |
@@ -276,4 +354,4 @@ No NVIDIA binaries, kernel sources or Ubuntu packages are stored here. The scrip
 
 ## Disclaimer
 
-This is an unofficial hobby project, not affiliated with or supported by NVIDIA. It changes your board's boot configuration. The stock system stays on the card and stays the default boot entry, but keep a backup of anything on the card that matters.
+This is an unofficial hobby project, not affiliated with or supported by NVIDIA. Flashing the native image erases the card. The dual-boot install keeps the stock system on the card as the default boot entry, but keep a backup of anything on the card that matters.

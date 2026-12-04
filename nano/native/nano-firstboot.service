@@ -1,0 +1,17 @@
+[Unit]
+Description=First boot of the native image: grow the root filesystem, SSH keys, Ethernet MAC, swap
+Documentation=file:///usr/local/sbin/nano-firstboot
+ConditionPathExists=!/var/lib/nano-firstboot.done
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service systemd-machine-id-commit.service
+Before=network-pre.target NetworkManager.service ssh.service sysinit.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nano-firstboot
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=sysinit.target

@@ -11,8 +11,10 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 JAMMY_SH=${JAMMY_SH:-$HERE/jammy.sh}
-[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
-J=/opt/jammy
+# JAMMY_ROOT: build in another 22.04 tree instead of /opt/jammy (the native image build on the
+# PC passes its root and runs rootless, with JAMMY_SH=pc/jammy-pc.sh and JAMMY_PC=<root>).
+[[ $EUID -eq 0 || -n ${JAMMY_ROOT:-} ]] || { echo "run with sudo" >&2; exit 1; }
+J=${JAMMY_ROOT:-/opt/jammy}
 mkdir -p $J/root/nano-src $J/opt/nano-gpu $J/usr/share/vulkan/implicit_layer.d
 cp "$HERE"/{nano-wsi-layer.c,vk-probe.c,vk-probe.comp,vk-present.c} $J/root/nano-src/
 install -m 0644 "$HERE/nano_wsi_layer.json" $J/usr/share/vulkan/implicit_layer.d/

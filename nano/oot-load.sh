@@ -37,24 +37,14 @@ for m in "${ORDER[@]}"; do
   dmesg | tail -n +$((before + 1)) | sed 's/^/   /'
   [[ ${fail:-0} == 1 ]] && exit 1
 done
-# GPU frequency governor. nvgpu registers with the in-kernel simple_ondemand (patch 0014), which
-# only scales up above 90% load: a GL frame loop alternates CPU and GPU work, so it sits at the
-# lowest clock (glmark2 382 vs 1342 pinned at 921.6 MHz). NVIDIA's podgov with a 40% load target
-# (stock: 70%) tracks such loads. NANO_GPU_GOVERNOR / NANO_GPU_LOAD_TARGET (per mille) override.
+# GPU frequency governor and clock cap: nvgpu registers its devfreq device only when the GPU
+# first powers on, so nano-gpu-devfreq does that from a udev rule (99-nano-mainline-gpu.rules).
+# If the device is already there (nvgpu was up before), apply them now.
 DF=/sys/class/devfreq/57000000.gpu
-# nvgpu registers its devfreq device a few seconds after insmod (on first power-on).
-if grep -q '^nvgpu ' /proc/modules; then
-  for i in $(seq 1 30); do [[ -d $DF ]] && break; sleep 0.5; done
-fi
 if [[ -d $DF ]]; then
-  gov=${NANO_GPU_GOVERNOR:-nvhost_podgov}
-  if grep -qw "$gov" $DF/available_governors && echo "$gov" > $DF/governor; then
-    pod=/sys/kernel/debug/57000000.gpu_scaling
-    [[ $gov == nvhost_podgov && -w $pod/load_target ]] && echo "${NANO_GPU_LOAD_TARGET:-400}" > $pod/load_target
-    echo "== GPU governor: $(cat $DF/governor)${pod:+ (load_target $(cat $pod/load_target 2>/dev/null))}"
-  else
-    echo "== GPU governor: $gov unavailable, staying on $(cat $DF/governor)"
-  fi
+  for g in /usr/local/sbin/nano-gpu-devfreq "$(dirname "$0")/nano-gpu-devfreq"; do
+    [[ -x $g ]] && { "$g" | sed 's/^/== /'; break; }
+  done
 fi
 echo
 echo "loaded: ${ORDER[*]}"

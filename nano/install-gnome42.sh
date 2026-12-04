@@ -5,7 +5,8 @@
 #   /etc/udev/rules.d/99-nano-mainline-gpu.rules   nvgpu nodes for the video group
 #   /opt/jammy/opt/nano-gpu/libgbm-modifier-shim.so  built inside the 22.04 tree
 #   /usr/local/bin/nano-gnome42, /etc/systemd/system/nano-gnome42.service
-#   /usr/local/sbin/nano-mainline-gpu (+ .service, enabled), /usr/local/sbin/nano-oot-load
+#   /usr/local/sbin/nano-mainline-gpu (+ .service, enabled), /usr/local/sbin/nano-oot-load,
+#   /usr/local/sbin/nano-gpu-devfreq (GPU governor + clock cap, run by the udev rule)
 #   nano-mainline-flag.service (/run/nano-mainline on *-nano), nano-jammy-packagekit.service
 #   (22.04 PackageKit for GNOME Software / pkcon on mainline), /opt/jammy/opt/nano-gpu/bin/sudo
 #   (apt through PackageKit inside the session sandbox), the polkit password bridge
@@ -36,6 +37,7 @@ mkdir -p /etc/systemd/system/gdm.service.d
 install -m 0644 "$HERE/gdm-nano-gnome42.conf" /etc/systemd/system/gdm.service.d/nano-gnome42.conf
 install -m 0755 "$HERE/oot-load.sh" /usr/local/sbin/nano-oot-load
 install -m 0755 "$HERE/nano-mainline-gpu" /usr/local/sbin/nano-mainline-gpu
+install -m 0755 "$HERE/nano-gpu-devfreq" /usr/local/sbin/nano-gpu-devfreq
 install -m 0644 "$HERE/nano-mainline-gpu.service" /etc/systemd/system/
 install -m 0644 "$HERE/nano-mainline-flag.service" "$HERE/nano-jammy-packagekit.service" /etc/systemd/system/
 mkdir -p $J/opt/nano-gpu/bin

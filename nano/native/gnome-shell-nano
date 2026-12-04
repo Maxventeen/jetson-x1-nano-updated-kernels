@@ -1,0 +1,19 @@
+#!/bin/sh
+# Native image only: installed as /usr/bin/gnome-shell, with Ubuntu's binary diverted to
+# /usr/bin/gnome-shell.real (dpkg-divert, so package updates keep this in place). GNOME Shell,
+# on the login screen (gdm) and in the session, renders with NVIDIA's GLES on nvgpu and scans
+# out through tegra-drm, with the same settings the dual-boot card's nano-gnome42 uses:
+#  - NVIDIA's EGL/GLX vendor libraries (glvnd), not Mesa's;
+#  - gbm-modifier-shim: LINEAR screen buffers. With compressible GPU mappings off (patch
+#    0021, against the compression corruption) NVIDIA's EGL cannot create window surfaces on
+#    block-linear scanout buffers.
+# Xwayland and the apps the shell starts inherit this environment.
+export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}"
+export __GLX_VENDOR_LIBRARY_NAME="${__GLX_VENDOR_LIBRARY_NAME:-nvidia}"
+export NANO_GBM_SHIM_LINEAR="${NANO_GBM_SHIM_LINEAR:-1}"
+SHIM=/opt/nano-gpu/libgbm-modifier-shim.so
+case ":${LD_PRELOAD:-}:" in
+  *":$SHIM:"*) ;;
+  *) [ -e "$SHIM" ] && export LD_PRELOAD="$SHIM${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+esac
+exec /usr/bin/gnome-shell.real "$@"

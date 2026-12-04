@@ -7,7 +7,8 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 JAMMY_SH=${JAMMY_SH:-$HERE/jammy.sh}
-[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+# JAMMY_ROOT set: another 22.04 tree, entered with JAMMY_SH (the native image build on the PC).
+[[ $EUID -eq 0 || -n ${JAMMY_ROOT:-} ]] || { echo "run with sudo" >&2; exit 1; }
 "$JAMMY_SH" bash -c '
 set -e
 export DEBIAN_FRONTEND=noninteractive

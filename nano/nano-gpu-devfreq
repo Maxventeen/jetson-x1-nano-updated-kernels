@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# GPU frequency governor and clock cap for the mainline (*-nano) kernel; does nothing on stock 4.9.
+# Run by udev (99-nano-mainline-gpu.rules) when nvgpu registers its devfreq device. That happens
+# when the GPU first powers on for real (the first GL client, usually the login screen), not when
+# the module loads, so a boot service cannot simply wait for it. Safe to run again by hand.
+#
+# nvgpu registers with the in-kernel simple_ondemand (patch 0014), which only scales up above 90%
+# load: a GL frame loop alternates CPU and GPU work, so it sits at the lowest clock (glmark2 382 vs
+# 1342 pinned at 921.6 MHz). NVIDIA's podgov ("nvhost_podgov", as stock uses) with a 40% load
+# target (stock: 70%) tracks such loads.
+# Settings, in /etc/default/nano-mainline-gpu:
+#   NANO_GPU_MAX_HZ=614400000   GPU clock cap (for a 5 V 3 A supply: at 921.6 MHz, 1.146 V, the
+#                               board browned out under glmark2); default: no cap
+#   NANO_GPU_GOVERNOR=...       default nvhost_podgov
+#   NANO_GPU_LOAD_TARGET=400    podgov load target, per mille
+set -uo pipefail
+case "$(uname -r)" in *-nano) ;; *) exit 0 ;; esac
+[[ -r /etc/default/nano-mainline-gpu ]] && . /etc/default/nano-mainline-gpu
+DF=/sys/class/devfreq/57000000.gpu
+[[ -d $DF ]] || { echo "no GPU devfreq device ($DF)"; exit 0; }
+log() { echo "$*"; logger -t nano-gpu-devfreq -- "$*" 2>/dev/null || true; }
+
+gov=${NANO_GPU_GOVERNOR:-nvhost_podgov}
+if ! grep -qw "$gov" $DF/available_governors; then
+  # governor_pod_scaling is loaded just before nvgpu; give its registration a moment
+  for _ in $(seq 1 20); do grep -qw "$gov" $DF/available_governors && break; sleep 0.25; done
+fi
+if grep -qw "$gov" $DF/available_governors && echo "$gov" > $DF/governor; then
+  pod=/sys/kernel/debug/57000000.gpu_scaling
+  [[ $gov == nvhost_podgov && -w $pod/load_target ]] && echo "${NANO_GPU_LOAD_TARGET:-400}" > $pod/load_target
+  log "GPU governor: $(cat $DF/governor)$([[ -r $pod/load_target ]] && echo " (load_target $(cat $pod/load_target))")"
+else
+  log "GPU governor: $gov unavailable, staying on $(cat $DF/governor)"
+fi
+if [[ -n ${NANO_GPU_MAX_HZ:-} ]]; then
+  echo "$NANO_GPU_MAX_HZ" > $DF/max_freq && log "GPU max: $(cat $DF/max_freq) Hz"
+fi
+exit 0

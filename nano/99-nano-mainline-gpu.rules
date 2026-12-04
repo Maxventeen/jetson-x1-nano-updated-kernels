@@ -11,3 +11,6 @@ SUBSYSTEM=="nvidia-gpu-v2", KERNEL=="dbg|ctxsw|prof|prof-ctx|prof-dev", GROUP="d
 # driver binds (Orin: 15480000.nvdec). Same here for the Nano's NVDEC/NVENC (mainline only).
 KERNEL=="54480000.nvdec", DRIVER=="tegra-nvdec", ACTION=="bind", RUN+="/bin/mknod -m 666 /dev/v4l2-nvdec c 1 3"
 KERNEL=="544c0000.nvenc", DRIVER=="tegra-nvenc", ACTION=="bind", RUN+="/bin/mknod -m 666 /dev/v4l2-nvenc c 1 3"
+# GPU governor (podgov) and clock cap: nvgpu registers its devfreq device only when the GPU first
+# powers on (the first GL client), so it is set up here, whenever that happens. No-op on stock 4.9.
+SUBSYSTEM=="devfreq", KERNEL=="57000000.gpu", ACTION=="add", RUN+="/usr/local/sbin/nano-gpu-devfreq"

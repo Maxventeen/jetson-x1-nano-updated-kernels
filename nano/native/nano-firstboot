@@ -1,0 +1,59 @@
+#!/bin/sh
+# Native image only: one-time setup on the first boot of a freshly flashed card. Installed as
+# /usr/local/sbin/nano-firstboot, run by nano-firstboot.service before the network and SSH.
+#   1. grow the root partition and filesystem to fill the card (the image is only as big as
+#      its contents);
+#   2. SSH host keys (the image ships none, so no two cards share keys);
+#   3. Ethernet MAC: the RTL8168H has no MAC of its own, and without one in the device tree the
+#      kernel picks a random one every boot (a new DHCP address every boot). Use the board's MAC
+#      if the bootloader passed it (/chosen/nvidia,ethernet-mac), else a stable locally
+#      administered one made from the machine ID, and write it into the mainline DTB so later
+#      boots keep it. Skipped when the DTB already has one (make-native-rootfs.sh --mac).
+#   4. a swapfile (NANO_SWAP_MB, default 2048; 0 for none).
+# Each step is safe to repeat; the service runs until /var/lib/nano-firstboot.done exists.
+set -u
+log() { echo "nano-firstboot: $*"; }
+[ -r /etc/default/nano-firstboot ] && . /etc/default/nano-firstboot
+
+# 1. grow / to the end of the card
+ROOTPART=$(findmnt -no SOURCE /)
+DISK=/dev/$(lsblk -no PKNAME "$ROOTPART" | head -1)
+PARTNO=$(cat "/sys/class/block/$(basename "$ROOTPART")/partition" 2>/dev/null)
+if [ -b "$DISK" ] && [ -n "$PARTNO" ]; then
+  sfdisk --relocate gpt-bak-std "$DISK" >/dev/null 2>&1 || true   # backup GPT to the card's end
+  if growpart "$DISK" "$PARTNO"; then log "grew $ROOTPART"; fi
+  resize2fs "$ROOTPART" >/dev/null 2>&1 && log "root filesystem: $(df -h / | awk 'NR==2{print $2}')"
+fi
+
+# 2. SSH host keys
+ssh-keygen -A && log "SSH host keys ready"
+
+# 3. Ethernet MAC
+REL=$(uname -r)
+DTB=/boot/dtb/$REL/tegra210-p3450-0000.dtb
+ETH_NODE=/pcie@1003000/pci@2,0/ethernet@0,0
+if [ -f "$DTB" ] && ! fdtget -t bx "$DTB" "$ETH_NODE" local-mac-address >/dev/null 2>&1; then
+  MAC=$(tr -d '\0' < /proc/device-tree/chosen/nvidia,ethernet-mac 2>/dev/null | tr 'A-F' 'a-f')
+  if ! echo "$MAC" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || [ "$MAC" = 00:00:00:00:00:00 ]; then
+    MAC=$(printf '02%s' "$(sha256sum /etc/machine-id | cut -c1-10)" | sed 's/../&:/g; s/:$//')
+    log "no MAC from the bootloader: using $MAC (locally administered, stable)"
+  else
+    log "MAC from the bootloader: $MAC"
+  fi
+  # shellcheck disable=SC2046
+  fdtput -t bx "$DTB" "$ETH_NODE" local-mac-address $(echo "$MAC" | tr ':' ' ') && log "MAC written to $DTB"
+  # this boot too (NetworkManager has not started yet)
+  ip link set eth0 down 2>/dev/null; ip link set eth0 address "$MAC" 2>/dev/null && log "eth0 now $MAC"
+fi
+
+# 4. swapfile
+SWAP_MB=${NANO_SWAP_MB:-2048}
+if [ "$SWAP_MB" -gt 0 ] && [ ! -e /swapfile ]; then
+  if fallocate -l "${SWAP_MB}M" /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null; then
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    swapon /swapfile && log "swapfile ${SWAP_MB} MB on"
+  fi
+fi
+
+mkdir -p /var/lib && touch /var/lib/nano-firstboot.done
+log "done"

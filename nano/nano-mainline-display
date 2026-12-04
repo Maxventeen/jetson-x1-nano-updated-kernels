@@ -23,6 +23,7 @@ fi
 for _ in $(seq 1 50); do [[ -c /dev/dri/card0 ]] && break; sleep 0.1; done
 [[ -c /dev/dri/card0 ]] || { log "no /dev/dri/card0"; exit 1; }
 
-if ! findmnt -rno TARGET /etc/X11/xorg.conf >/dev/null 2>&1; then
+# Dual-boot card only (install-display.sh installs the config); the native image has no Xorg.
+if [[ -f /etc/X11/xorg.conf.mainline ]] && ! findmnt -rno TARGET /etc/X11/xorg.conf >/dev/null 2>&1; then
   mount --bind /etc/X11/xorg.conf.mainline /etc/X11/xorg.conf && log "Xorg: modesetting config active"
 fi
