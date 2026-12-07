@@ -149,8 +149,9 @@ deb https://repo.download.nvidia.com/jetson/common r36.5 main
 deb https://repo.download.nvidia.com/jetson/t234 r36.5 main
 SRC
   J apt-get update -q
-  # CUDA 12.6 (board-independent packages from the r36.5 repo) and GL/EGL headers
-  apt_in cuda-nvcc-12-6 cuda-cudart-dev-12-6 cuda-driver-dev-12-6 libegl-dev libgles-dev libglvnd-dev
+  # CUDA 12.6 (board-independent packages from the r36.5 repo) and GL/EGL headers. nvml-dev is
+  # only the header (no NVML on Tegra): llama.cpp's CUDA backend includes it and loads NVML at run time.
+  apt_in cuda-nvcc-12-6 cuda-cudart-dev-12-6 cuda-driver-dev-12-6 cuda-nvml-dev-12-6 libegl-dev libgles-dev libglvnd-dev
   [[ -e $R/usr/local/cuda || -L $R/usr/local/cuda ]] || ln -s cuda-12.6 "$R/usr/local/cuda"
   printf 'PATH="/usr/local/cuda/bin:$PATH"\n' > "$R/etc/profile.d/cuda.sh"
   # NVIDIA r36.5.2 driver libraries, UNPACKED: their maintainer scripts expect an Orin. Not
@@ -218,6 +219,21 @@ if [[ $FIREFOX == 1 ]] && step firefox; then
   done_ firefox
 fi
 
+if step power-app; then
+  # Nano Power (power per rail, CPU/GPU limits) and the INA3221 power monitor in the DTB
+  # (kernel bundles built before build/kernel/dt-overlays/40-ina3221.dtso lack it)
+  N=$REPO/nano/power
+  install -m 0755 "$N/nano-power" "$R/usr/local/bin/nano-power"
+  install -m 0755 "$N/nano-power-set" "$R/usr/local/sbin/nano-power-set"
+  install -D -m 0644 "$N/io.github.maxventeen.nanopower.policy" "$R/usr/share/polkit-1/actions/io.github.maxventeen.nanopower.policy"
+  [[ $DESKTOP == 1 ]] && { apt_in python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+    install -m 0644 "$N/io.github.maxventeen.NanoPower.desktop" "$R/usr/share/applications/"; }
+  cp "$REPO/nano/add-power-monitor.sh" "$REPO/build/kernel/dt-overlays/40-ina3221.dtso" "$R/tmp/"
+  J env OVERLAY=/tmp/40-ina3221.dtso bash /tmp/add-power-monitor.sh "/boot/dtb/$KREL/tegra210-p3450-0000.dtb"
+  rm -f "$R/tmp/add-power-monitor.sh" "$R/tmp/40-ina3221.dtso"
+  done_ power-app
+fi
+
 if [[ $EXTRA == 1 ]] && step extra-repos; then
   bash "$REPO/nano/add-extra-repos.sh"
   done_ extra-repos
@@ -234,8 +250,9 @@ if step kernel; then
   cp -a "$T/boot/dtb/$KREL" "$R/boot/dtb/"
   cp -a "$T/lib/modules/$KREL" "$R/lib/modules/"
   cp -a "$T/lib/firmware/." "$R/lib/firmware/"
-  install -m 0755 "$T/nano/nano-mainline-limits.sh" "$R/usr/local/sbin/nano-mainline-limits"
-  install -m 0644 "$T/nano/nano-mainline-limits.service" "$R/etc/systemd/system/"
+  # (from this repository rather than the kernel bundle: the bundle's copy can be older)
+  install -m 0755 "$REPO/build/kernel/nano/nano-mainline-limits.sh" "$R/usr/local/sbin/nano-mainline-limits"
+  install -m 0644 "$REPO/build/kernel/nano/nano-mainline-limits.service" "$R/etc/systemd/system/"
   install -m 0755 "$T/nano/mainline-check.sh" "$R/usr/local/sbin/nano-mainline-check" 2>/dev/null || true
   rm -rf "$T"; trap - EXIT
   tar -xzf "$OBUNDLE" -C "$R" ./opt

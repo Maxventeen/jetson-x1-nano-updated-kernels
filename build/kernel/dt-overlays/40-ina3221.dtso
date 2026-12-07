@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0
+// The module's INA3221 power monitor: 0x40 on the VI I2C controller (host1x/i2c@546c0000, which
+// mainline's p3450 board file already enables), as on stock L4T (tegra210-porg-powermon-
+// p3448-0000-a00.dtsi: 5 mOhm shunts on all three channels). Mainline has no node for it, so no
+// power readings; with it, the in-tree ina3221 driver gives hwmon readings per rail.
+// Channel order as measured on a B01 (GPU load moves channel 1, CPU load channel 2, channel 0 is
+// the largest): 0 = module 5 V input, 1 = GPU, 2 = CPU. L4T's file names 0 and 1 the other way.
+// No #include: also applied on the board by nano/add-power-monitor.sh (dtc + fdtoverlay).
+/dts-v1/;
+/plugin/;
+
+&{/host1x@50000000/i2c@546c0000} {
+	power-sensor@40 {
+		compatible = "ti,ina3221";
+		reg = <0x40>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		input@0 {
+			reg = <0x0>;
+			label = "VDD_IN";
+			shunt-resistor-micro-ohms = <5000>;
+		};
+
+		input@1 {
+			reg = <0x1>;
+			label = "VDD_GPU";
+			shunt-resistor-micro-ohms = <5000>;
+		};
+
+		input@2 {
+			reg = <0x2>;
+			label = "VDD_CPU";
+			shunt-resistor-micro-ohms = <5000>;
+		};
+	};
+};

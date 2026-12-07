@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Applies CPU/GPU limits on the mainline (*-nano) kernel. Runs as root: the Nano Power app calls
+# it through pkexec (polkit action io.github.maxventeen.nanopower.set), or use it with sudo:
+#   nano-power-set [--cpu-max KHZ|max] [--gpu-max HZ|max] [--cores 1-4] [--save]
+#     --cpu-max  CPU clock cap in kHz, a value from the CPU's frequency table
+#     --gpu-max  GPU clock cap in Hz, a value from the GPU's frequency table
+#     --cores    CPU cores to keep on (cpu0 always stays on)
+#     --save     also keep them after a reboot: /etc/default/nano-mainline-limits (CPU, cores;
+#                read by nano-mainline-limits.service) and /etc/default/nano-mainline-gpu (GPU;
+#                read by nano-gpu-devfreq when the GPU powers up)
+# Prints the resulting state. Only values from the hardware's own tables are accepted.
+set -euo pipefail
+CPU=/sys/devices/system/cpu
+POL=$CPU/cpufreq/policy0
+GPU=/sys/class/devfreq/57000000.gpu
+LIM=/etc/default/nano-mainline-limits
+GPUDEF=/etc/default/nano-mainline-gpu
+GPU_TABLE="76800000 153600000 230400000 307200000 384000000 460800000 537600000 614400000 691200000 768000000 844800000 921600000"
+die() { echo "nano-power-set: $*" >&2; exit 2; }
+[[ $EUID -eq 0 ]] || die "run as root"
+cpu_max="" gpu_max="" cores="" save=0
+while (($#)); do
+  case $1 in
+    --cpu-max) cpu_max=${2:-}; shift 2 ;;
+    --gpu-max) gpu_max=${2:-}; shift 2 ;;
+    --cores) cores=${2:-}; shift 2 ;;
+    --save) save=1; shift ;;
+    *) die "unknown option '$1'" ;;
+  esac
+done
+
+if [[ -n $cpu_max ]]; then
+  [[ $cpu_max == max ]] && cpu_max=$(<"$POL/cpuinfo_max_freq")
+  [[ " $(<"$POL/scaling_available_frequencies") " == *" $cpu_max "* ]] || die "CPU: $cpu_max kHz is not in the frequency table"
+fi
+if [[ -n $gpu_max ]]; then
+  # the devfreq device appears when the GPU first powers up; before that, the known GM20B table
+  table=$GPU_TABLE; [[ -r $GPU/available_frequencies ]] && table=$(<"$GPU/available_frequencies")
+  [[ $gpu_max == max ]] && gpu_max=$(tr ' ' '\n' <<<"$table" | sort -n | tail -1)
+  [[ " $table " == *" $gpu_max "* ]] || die "GPU: $gpu_max Hz is not in the frequency table"
+fi
+ncpu=$(ls -d $CPU/cpu[0-9]* | wc -l)
+if [[ -n $cores ]]; then
+  [[ $cores =~ ^[0-9]+$ ]] && ((cores >= 1 && cores <= ncpu)) || die "cores: 1 to $ncpu"
+fi
+
+if [[ -n $cores ]]; then
+  for c in $CPU/cpu[1-9]*; do
+    n=${c##*/cpu}; [[ -w $c/online ]] || continue
+    want=0; ((n < cores)) && want=1
+    [[ $(<"$c/online") == "$want" ]] || echo $want > "$c/online"
+  done
+fi
+if [[ -n $cpu_max ]]; then
+  for p in $CPU/cpufreq/policy*; do echo "$cpu_max" > "$p/scaling_max_freq"; done
+fi
+if [[ -n $gpu_max && -w $GPU/max_freq ]]; then
+  echo "$gpu_max" > "$GPU/max_freq"
+fi
+
+set_kv() {   # file key value: replace or add KEY=value
+  touch "$1"
+  if grep -q "^$2=" "$1"; then sed -i "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >> "$1"; fi
+}
+if ((save)); then
+  [[ -n $cpu_max ]] && set_kv $LIM NANO_CPU_MAX_KHZ "$cpu_max"
+  [[ -n $cores ]] && set_kv $LIM NANO_CPU_ONLINE "$cores"
+  if [[ -n $gpu_max ]]; then
+    set_kv $GPUDEF NANO_GPU_MAX_HZ "$gpu_max"
+    set_kv $LIM NANO_GPU_MAX_HZ "$gpu_max"     # the stock 4.9 kernel reads it from here
+  fi
+fi
+
+msg="CPU max $(<"$POL/scaling_max_freq") kHz, cores $(<$CPU/online)"
+[[ -r $GPU/max_freq ]] && msg+=", GPU max $(<"$GPU/max_freq") Hz"
+((save)) && msg+=" (saved)"
+echo "$msg"
+logger -t nano-power -- "$msg${SUDO_USER:+ by $SUDO_USER}${PKEXEC_UID:+ by uid $PKEXEC_UID}" 2>/dev/null || true

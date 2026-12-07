@@ -156,7 +156,7 @@ nvcc --version            # CUDA 12.6
 
   A card built without them, or with `--no-extra-repos`, can add them later: `sudo bash nano/add-extra-repos.sh` from a copy of this repository on the Nano, or only some, e.g. `... add-extra-repos.sh docker nodejs`. Skip `nvidia-jetpack`, `nvidia-l4t-*`, TensorRT, cuDNN, VPI and `nvidia-container-toolkit` from NVIDIA's r36.5 source: they are built for Orin, and some L4T packages change the boot setup. From that source, use only the CUDA 12.6 packages (`cuda-*-12-6`, `libcublas-dev-12-6`, ...). Also avoid Mesa PPAs (kisak, oibaf): they replace the GBM library the desktop depends on.
 - **Moonlight:** build it on the PC as in [dual-boot step 6](#6-optional-moonlight-game-streaming). On the Nano, install its runtime libraries with `sudo apt install --no-install-recommends` and the same package list as there. Then, on the PC, run `pc/push-moonlight.sh --native nano@jetson-nano.local`.
-- **Clock caps:** `/etc/default/nano-mainline-limits` (CPU) and `/etc/default/nano-mainline-gpu` (GPU). Delete both for no caps.
+- **Clock caps:** set them in the Nano Power app (see [Power and clock limits](#power-and-clock-limits)), or edit `/etc/default/nano-mainline-limits` (CPU, cores) and `/etc/default/nano-mainline-gpu` (GPU). Delete both for no caps.
 
 ## Install: dual-boot with the stock system
 
@@ -307,6 +307,29 @@ Moonlight appears in the app grid. Add your PC running [Sunshine](https://github
 
 **Native card:** it's an ordinary Ubuntu 22.04 system. Use `sudo apt` and GNOME Software, and Settings for users, network and displays. Don't install Ubuntu's own kernel packages: the board boots only the kernel listed in `/boot/extlinux/extlinux.conf`.
 
+### Power and clock limits
+
+**Nano Power** (in the app grid, native card) shows the board's power use and sets the CPU and GPU limits:
+
+- **Power, measured:** the module's 5 V input, the GPU rail and the CPU rail, from the module's INA3221 power monitor, with a 2-minute graph, the peak, and the lowest input voltage. If the input drops below 4.85 V, the supply or its cable can't keep up: that is what powers the board off under load.
+- **Limits:** CPU maximum clock, number of CPU cores, GPU maximum clock, or a preset (Low power, 5 V 3 A supply, Balanced, Stock maximum, Max clocks). Max clocks runs the CPU at 1912.5 MHz, above NVIDIA's 1479 MHz rating: the mainline kernel's table goes that high, but whether a given chip is stable there is luck of the draw. The app shows the estimated draw at full load for the chosen limits. **Apply** asks for your password; **Keep after reboot** saves them.
+- **In a terminal:** `nano-power status` (one reading) or `nano-power watch`; set limits with `sudo nano-power-set --cpu-max 1224000 --cores 4 --gpu-max 614400000 [--save]`.
+
+Measured on one board with a fan, all 4 CPU cores busy in `stress-ng --verify` and the GPU in gpu-burn:
+
+| CPU / GPU clocks | Load | Module input | GPU rail | CPU rail |
+|---|---|---|---|---|
+| any | Idle, desktop running | 2.5 W | 0.04 W (power-gated) | 0.6 W |
+| 1224 / 614.4 MHz | GPU only | 5.3 W | 2.5 W | 0.6 W |
+| 1224 / 614.4 MHz | GPU and CPU | 7.2 W | 2.5 W | 2.4 W |
+| 1428 / 921.6 MHz (stock maximum) | GPU and CPU | 11.2 W | 5.5 W | 3.0 W |
+| 1734 / 921.6 MHz | GPU and CPU | 13.0 W | 5.6 W | 4.8 W |
+| 1912.5 MHz | CPU only | 8.1 W | 0.1 W | 5.8 W |
+
+A 5 V 3 A micro-USB supply sagged to 4.67 V at only 4 W, and the board powered off under the 7 W load. A 5 V 6 A barrel-jack supply (with the J48 jumper fitted) handled the stock maximum. At 13 W it sagged to about 4.7 V, so at full CPU and GPU load past the stock maximum, the cable's thickness and length matter as much as the supply's rating.
+
+The power monitor needs a device tree entry that mainline lacks. Kernel bundles built from this repository include it (`build/kernel/dt-overlays/40-ina3221.dtso`); on a card from an older bundle, `sudo bash nano/install-nano-power.sh` installs the app and adds it (`nano/add-power-monitor.sh`); reboot once. Without it, the app estimates power from clocks and load.
+
 **Dual-boot card:**
 
 - **Boot mainline once:** `sudo ~/nano-mainline/nano/trial-boot.sh --reboot`. The next reboot is stock again.
@@ -361,7 +384,7 @@ scripts/03-package-oot.sh
 
 | Folder | What | Runs on |
 |---|---|---|
-| `nano/` | install scripts, services and helpers for the board; `nano/native/` holds the native card's extra files (first-boot setup, gdm and GNOME Shell GPU settings) | the Nano |
+| `nano/` | install scripts, services and helpers for the board; `nano/native/` holds the native card's extra files (first-boot setup, gdm and GNOME Shell GPU settings), `nano/power/` the Nano Power app | the Nano |
 | `pc/` | native image build (`make-native-rootfs.sh`, `make-native-image.sh`), recovery, netconsole listener, Moonlight build tree and push | the PC |
 | `build/kernel/` | kernel build: scripts, config fragment, device tree, 3 kernel patches, and the scripts bundled into the kernel tarball (`nano/`: install, trial boot, clock caps) | the PC |
 | `build/nvidia-oot/` | NVIDIA driver build: scripts and 26 patches that bring Tegra210 back to the r36.5.2 drivers | the PC |

@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Nano Power: power use per rail, and CPU/GPU limits, for the Jetson Nano on the mainline kernel.
+
+  nano-power            the desktop app (GTK 4 + libadwaita)
+  nano-power status     one reading, as text (works over SSH)
+  nano-power watch      a reading every second, as text
+
+Power comes from the module's INA3221 power monitor (5 V module input, GPU rail, CPU rail), when
+the device tree declares it (build/kernel/dt-overlays/40-ina3221.dtso, or
+nano/add-power-monitor.sh for older kernel bundles). Without it the app estimates from clocks
+and load, with a model calibrated on readings from that monitor. Limits are applied by
+nano-power-set, through pkexec.
+"""
+import glob
+import os
+import sys
+import time
+
+APP_ID = "io.github.maxventeen.NanoPower"
+HELPER = "/usr/local/sbin/nano-power-set"
+CPU = "/sys/devices/system/cpu"
+POL = CPU + "/cpufreq/policy0"
+GPU_DF = "/sys/class/devfreq/57000000.gpu"
+GPU_DEV = "/sys/devices/platform/57000000.gpu"
+GPU_TABLE = [76800000, 153600000, 230400000, 307200000, 384000000, 460800000, 537600000,
+             614400000, 691200000, 768000000, 844800000, 921600000]
+STOCK_CPU_MAX_KHZ = 1479000        # NVIDIA's rating (MAXN); mainline's table goes higher
+LOW_VOLTS = 4.85                   # input below this: the supply or its cable is sagging
+
+
+def rd(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rd_int(path, default=None):
+    v = rd(path)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_cpulist(s):
+    out = set()
+    for part in (s or "").split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        elif part:
+            out.add(int(part))
+    return out
+
+
+# --- estimate model ---------------------------------------------------------------------------
+# Rail power ~ idle + k * f * V^2 * activity. Calibrated on one B01 with its INA3221 (2026-12-04,
+# 2026-12-06): idle: input 2.5 W (CPU rail 0.6, GPU rail 0.04 power-gated); 4 cores busy (stress-ng
+# matrixprod): CPU rail 2.35 W at 1224 MHz, 3.0 W at 1428, 4.75 W at 1734, 5.8 W at 1912.5;
+# gpu-burn: GPU rail 2.5 W at 614.4 MHz, 5.5 W at 921.6 MHz; the rest of the board grows with load
+# (memory traffic, regulator losses): input 7.2 W at 1224/614.4, 11.2 W at 1428/921.6, 13.0 W at
+# 1734/921.6. GPU voltages: nvgpu's DVFS table on that board (950 mV up to 614.4 MHz). CPU voltages:
+# effective values fitted to those readings (they include leakage; the DFLL picks the real ones).
+CPU_V = [(204000, 0.82), (612000, 0.82), (816000, 0.83), (1020000, 0.88), (1224000, 0.93),
+         (1428000, 1.00), (1632000, 1.11), (1734000, 1.175), (1836000, 1.22), (1912500, 1.25)]
+GPU_V = [(76800000, 0.95), (614400000, 0.95), (691200000, 0.985), (768000000, 1.035),
+         (844800000, 1.088), (921600000, 1.146)]
+REST_W = 1.85          # input minus the CPU and GPU rails at idle: memory, I/O, regulators
+REST_LOAD = 0.1        # ... plus this share of the CPU + GPU rails under load
+CPU_IDLE_W = 0.45
+K_CPU = 0.449          # W per core per GHz per V^2
+GPU_GATED_W = 0.04
+GPU_IDLE_W = 0.15
+K_GPU = 4.4            # W per GHz per V^2
+
+
+def interp(table, x):
+    if x <= table[0][0]:
+        return table[0][1]
+    for (x0, y0), (x1, y1) in zip(table, table[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return table[-1][1]
+
+
+def est_cpu(khz, busy_cores):
+    return CPU_IDLE_W + K_CPU * khz / 1e6 * interp(CPU_V, khz) ** 2 * busy_cores
+
+
+def est_gpu(hz, load, gated=False):
+    if gated:
+        return GPU_GATED_W
+    return GPU_IDLE_W + K_GPU * hz / 1e9 * interp(GPU_V, hz) ** 2 * load
+
+
+def est_peak(cpu_khz, cores, gpu_hz):
+    """Full CPU and GPU load at these limits: (total, cpu, gpu)."""
+    c, g = est_cpu(cpu_khz, cores), est_gpu(gpu_hz, 1.0)
+    return REST_W + (1 + REST_LOAD) * (c + g), c, g
+
+
+# --- hardware ---------------------------------------------------------------------------------
+class Hardware:
+    def __init__(self):
+        self.ina = None
+        self.rails = {}                       # "in"/"gpu"/"cpu" -> channel number
+        for d in glob.glob("/sys/class/hwmon/hwmon*"):
+            if rd(d + "/name") == "ina3221":
+                self.ina = d
+        if self.ina:
+            default = {1: "in", 2: "gpu", 3: "cpu"}
+            for ch in (1, 2, 3):
+                label = (rd(f"{self.ina}/in{ch}_label") or "").upper()
+                key = ("gpu" if "GPU" in label else "cpu" if "CPU" in label
+                       else "in" if label.endswith("IN") else default[ch])
+                self.rails[key] = ch
+        self.fan = next((d for d in glob.glob("/sys/class/hwmon/hwmon*")
+                         if rd(d + "/name") == "pwmfan"), None)
+        self.thermal = {}
+        for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+            t = rd(z + "/type") or ""
+            if t.startswith(("cpu", "gpu", "mem", "pll")):
+                self.thermal[t.split("-")[0]] = z + "/temp"
+        self.ncpu = len(glob.glob(CPU + "/cpu[0-9]*"))
+        self.cpu_table = sorted(int(x) for x in (rd(POL + "/scaling_available_frequencies") or "").split())
+        self._stat = None
+
+    @property
+    def measured(self):
+        return self.ina is not None
+
+    def gpu_table(self):
+        t = rd(GPU_DF + "/available_frequencies")
+        return sorted(int(x) for x in t.split()) if t else GPU_TABLE
+
+    def read_rail(self, key):
+        ch = self.rails.get(key)
+        if not ch:
+            return None
+        mv, ma = rd_int(f"{self.ina}/in{ch}_input"), rd_int(f"{self.ina}/curr{ch}_input")
+        if mv is None or ma is None:
+            return None
+        return mv / 1000.0, ma / 1000.0           # volts, amps
+
+    def cpu_util(self):
+        """Busy fraction of the online cores since the last call, and the busy-core count."""
+        with open("/proc/stat") as f:
+            line = f.readline().split()
+        vals = [int(x) for x in line[1:9]]
+        idle, total = vals[3] + vals[4], sum(vals)
+        prev, self._stat = self._stat, (idle, total)
+        if not prev or total == prev[1]:
+            return 0.0
+        return max(0.0, min(1.0, 1 - (idle - prev[0]) / (total - prev[1])))
+
+    def snapshot(self):
+        s = {}
+        online = parse_cpulist(rd(CPU + "/online"))
+        s["cores"] = len(online) or 1
+        s["cpu_cur"] = rd_int(POL + "/scaling_cur_freq", 0)
+        s["cpu_max"] = rd_int(POL + "/scaling_max_freq", 0)
+        s["cpu_util"] = self.cpu_util()
+        s["gpu_cur"] = rd_int(GPU_DF + "/cur_freq")
+        s["gpu_max"] = rd_int(GPU_DF + "/max_freq")
+        load = rd_int(GPU_DEV + "/load")
+        s["gpu_load"] = None if load is None else load / 1000.0
+        s["gpu_gated"] = rd(GPU_DEV + "/is_railgated") in ("yes", "1", "Y")
+        s["temps"] = {k: rd_int(p, 0) / 1000.0 for k, p in self.thermal.items()}
+        s["fan"] = None if not self.fan else rd_int(self.fan + "/pwm1")
+        if self.measured:
+            s["src"] = "measured"
+            for k in ("in", "gpu", "cpu"):
+                r = self.read_rail(k)
+                s[k + "_v"], s[k + "_w"] = (r[0], r[0] * r[1]) if r else (None, None)
+        else:
+            s["src"] = "estimated"
+            busy = s["cpu_util"] * s["cores"]
+            s["cpu_w"] = est_cpu(s["cpu_cur"], busy)
+            s["gpu_w"] = (est_gpu(s["gpu_cur"] or 0, s["gpu_load"] or 0, s["gpu_gated"])
+                          if s["gpu_cur"] else GPU_GATED_W)
+            s["in_w"] = REST_W + s["cpu_w"] + s["gpu_w"]
+            s["in_v"] = s["gpu_v"] = s["cpu_v"] = None
+        return s
+
+
+def mhz(khz_or_hz, hz=False):
+    v = khz_or_hz / (1e6 if hz else 1e3)
+    return f"{v:.1f}".rstrip("0").rstrip(".") + " MHz"
+
+
+def text_line(hw, s):
+    w = lambda x: "  -  " if x is None else f"{x:5.2f}"
+    rest = (s["in_w"] - (s["gpu_w"] or 0) - (s["cpu_w"] or 0)) if s["in_w"] is not None else None
+    v = f" @ {s['in_v']:.2f} V" if s.get("in_v") else ""
+    gpu = ("off" if s["gpu_gated"] or s["gpu_cur"] is None else
+           f"{mhz(s['gpu_cur'], True)} {100 * (s['gpu_load'] or 0):3.0f}%")
+    t = " ".join(f"{k} {v:.0f}C" for k, v in sorted(s["temps"].items()))
+    return (f"[{s['src']}] total {w(s['in_w'])} W{v} | GPU {w(s['gpu_w'])} W | CPU {w(s['cpu_w'])} W"
+            f" | rest {w(rest)} W || CPU {mhz(s['cpu_cur'])} x{s['cores']} {100 * s['cpu_util']:3.0f}%"
+            f" (max {mhz(s['cpu_max'])}) | GPU {gpu}" +
+            (f" (max {mhz(s['gpu_max'], True)})" if s["gpu_max"] else "") + f" | {t}")
+
+
+def cli(mode):
+    hw = Hardware()
+    hw.cpu_util()
+    time.sleep(0.5)
+    if mode == "status":
+        print(text_line(hw, hw.snapshot()))
+        return 0
+    try:
+        while True:
+            print(text_line(hw, hw.snapshot()), flush=True)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+
+
+# --- desktop app ------------------------------------------------------------------------------
+PRESETS = [
+    # name, CPU kHz, cores, GPU Hz
+    ("Low power", 918000, 2, 460800000),
+    ("5 V 3 A supply (default)", 1224000, 4, 614400000),
+    ("Balanced (good 3 A supply)", 1428000, 4, 768000000),
+    ("Stock maximum (5 V 4 A supply)", 1428000, 4, 921600000),
+    ("Max clocks (overclock, 5 V 4 A+ supply)", 1912500, 4, 921600000),
+]
+
+
+def run_app():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gio, GLib, Gtk
+
+    HISTORY = 120     # seconds shown in the graph
+    SERIES = [("in", "Total", (0.21, 0.52, 0.89)), ("gpu", "GPU", (0.18, 0.76, 0.49)),
+              ("cpu", "CPU", (1.0, 0.47, 0.0))]
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Nano Power", default_width=560,
+                             default_height=860)
+            self.hw = Hardware()
+            self.hw.cpu_util()
+            self.hist = []                     # (in_w, gpu_w, cpu_w) per second
+            self.acc = []                      # fast samples within the current second
+            self.peak_w = 0.0
+            self.min_v = None
+            self.busy = False
+            self.updating = False
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.append(Adw.HeaderBar())
+            self.toasts = Adw.ToastOverlay()
+            scroll = Gtk.ScrolledWindow(vexpand=True)
+            self.toasts.set_child(scroll)
+            box.append(self.toasts)
+            self.set_content(box)
+            page = Adw.PreferencesPage()
+            scroll.set_child(page)
+
+            # Power
+            g = Adw.PreferencesGroup(title="Power")
+            g.set_description("Measured by the module's INA3221 power monitor" if self.hw.measured
+                              else "Estimated from clocks and load: no power monitor found "
+                                   "(sudo bash nano/add-power-monitor.sh, then reboot)")
+            # the graph above the rows: a group lists non-row widgets after its rows
+            self.graph = Gtk.DrawingArea(content_height=150, margin_bottom=6)
+            self.graph.set_draw_func(self.draw_graph)
+            graph_group = Adw.PreferencesGroup()
+            graph_group.add(self.graph)
+            page.add(graph_group)
+            page.add(g)
+            self.row_in = self.value_row(g, "Module input", "")
+            self.row_gpu = self.value_row(g, "GPU", "")
+            self.row_cpu = self.value_row(g, "CPU", "")
+            self.row_rest = self.value_row(g, "Memory, I/O and the rest", "")
+            self.row_peak = Adw.ActionRow(title="Peak")
+            reset = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER)
+            reset.connect("clicked", self.reset_peaks)
+            self.row_peak.add_suffix(reset)
+            g.add(self.row_peak)
+            self.row_warn = Adw.ActionRow(title="", visible=False)
+            self.row_warn.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+            g.add(self.row_warn)
+
+            # Now
+            g = Adw.PreferencesGroup(title="Now")
+            page.add(g)
+            self.row_ncpu = self.value_row(g, "CPU", "")
+            self.row_ngpu = self.value_row(g, "GPU", "")
+            self.row_temp = self.value_row(g, "Temperature", "")
+            self.row_fan = self.value_row(g, "Fan", "") if self.hw.fan else None
+
+            # Limits
+            g = Adw.PreferencesGroup(title="Limits")
+            g.set_description("Clock caps keep the peak draw within what the supply can deliver. "
+                              "The board runs from 5 V; a 3 A micro-USB supply sags first.")
+            page.add(g)
+            self.presets = Adw.ComboRow(title="Preset")
+            self.presets.set_model(Gtk.StringList.new(["Custom"] + [p[0] for p in PRESETS]))
+            self.presets.connect("notify::selected", self.on_preset)
+            g.add(self.presets)
+            self.cpu_vals = self.hw.cpu_table
+            self.cpu_row = self.combo(g, "CPU maximum", [
+                mhz(k) + ("  (above NVIDIA's rating)" if k > STOCK_CPU_MAX_KHZ else "")
+                for k in self.cpu_vals])
+            self.core_vals = list(range(1, self.hw.ncpu + 1))
+            self.core_row = self.combo(g, "CPU cores", [str(n) for n in self.core_vals])
+            self.gpu_vals = self.hw.gpu_table()
+            self.gpu_row = self.combo(g, "GPU maximum", [mhz(h, True) for h in self.gpu_vals])
+            self.row_est = Adw.ActionRow(title="Estimated full load")
+            self.row_est.set_subtitle_lines(2)
+            self.est_label = Gtk.Label(css_classes=["title-3"])
+            self.row_est.add_suffix(self.est_label)
+            g.add(self.row_est)
+            self.keep = Adw.ActionRow(title="Keep after reboot")
+            self.keep_sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=True)
+            self.keep.add_suffix(self.keep_sw)
+            self.keep.set_activatable_widget(self.keep_sw)
+            g.add(self.keep)
+            btns = Gtk.Box(spacing=12, halign=Gtk.Align.END, margin_top=12)
+            revert = Gtk.Button(label="Revert")
+            revert.connect("clicked", lambda *_: self.load_limits())
+            self.apply_btn = Gtk.Button(label="Apply", css_classes=["suggested-action"])
+            self.apply_btn.connect("clicked", self.apply)
+            btns.append(revert)
+            btns.append(self.apply_btn)
+            g.add(btns)
+
+            self.load_limits()
+            self.sample()
+            GLib.timeout_add(250, self.sample)
+
+        # widgets
+        def value_row(self, group, title, subtitle):
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            row.value = Gtk.Label(css_classes=["title-4"])
+            row.add_suffix(row.value)
+            group.add(row)
+            return row
+
+        def combo(self, group, title, items):
+            row = Adw.ComboRow(title=title)
+            row.set_model(Gtk.StringList.new(items))
+            row.connect("notify::selected", self.on_limit_changed)
+            group.add(row)
+            return row
+
+        # limits
+        @staticmethod
+        def nearest(vals, v):
+            return min(range(len(vals)), key=lambda i: abs(vals[i] - v))
+
+        def selection(self):
+            return (self.cpu_vals[self.cpu_row.get_selected()],
+                    self.core_vals[self.core_row.get_selected()],
+                    self.gpu_vals[self.gpu_row.get_selected()])
+
+        def load_limits(self):
+            s = self.hw.snapshot()
+            self.updating = True
+            self.cpu_row.set_selected(self.nearest(self.cpu_vals, s["cpu_max"]))
+            self.core_row.set_selected(self.nearest(self.core_vals, s["cores"]))
+            gmax = s["gpu_max"] or self.saved_gpu_max() or self.gpu_vals[-1]
+            self.gpu_row.set_selected(self.nearest(self.gpu_vals, gmax))
+            self.updating = False
+            self.on_limit_changed()
+
+        @staticmethod
+        def saved_gpu_max():
+            for line in (rd("/etc/default/nano-mainline-gpu") or "").splitlines():
+                if line.startswith("NANO_GPU_MAX_HZ="):
+                    try:
+                        return int(line.split("=", 1)[1])
+                    except ValueError:
+                        pass
+            return None
+
+        def on_preset(self, *_):
+            i = self.presets.get_selected()
+            if self.updating or i == 0:
+                return
+            _, cpu, cores, gpu = PRESETS[i - 1]
+            self.updating = True
+            self.cpu_row.set_selected(self.nearest(self.cpu_vals, cpu))
+            self.core_row.set_selected(self.nearest(self.core_vals, cores))
+            self.gpu_row.set_selected(self.nearest(self.gpu_vals, gpu))
+            self.updating = False
+            self.on_limit_changed()
+
+        def on_limit_changed(self, *_):
+            if self.updating:
+                return
+            cpu, cores, gpu = self.selection()
+            match = next((i + 1 for i, p in enumerate(PRESETS)
+                          if (self.cpu_vals[self.nearest(self.cpu_vals, p[1])], p[2],
+                              self.gpu_vals[self.nearest(self.gpu_vals, p[3])]) == (cpu, cores, gpu)), 0)
+            self.updating = True
+            self.presets.set_selected(match)
+            self.updating = False
+            tot, c, g = est_peak(cpu, cores, gpu)
+            self.est_label.set_label(f"≈ {tot:.1f} W")
+            rest = tot - c - g
+            note = "module input with everything busy"
+            if tot > 12:
+                note += "; past 12 W the supply and its cable must hold 5 V at 2.5 A or more"
+            self.row_est.set_subtitle(f"CPU {c:.1f} W + GPU {g:.1f} W + rest {rest:.1f} W, {note}")
+
+        def apply(self, *_):
+            if self.busy:
+                return
+            cpu, cores, gpu = self.selection()
+            args = ["pkexec", HELPER, "--cpu-max", str(cpu), "--cores", str(cores),
+                    "--gpu-max", str(gpu)] + (["--save"] if self.keep_sw.get_active() else [])
+            self.busy = True
+            self.apply_btn.set_sensitive(False)
+            try:
+                proc = Gio.Subprocess.new(args, Gio.SubprocessFlags.STDOUT_PIPE |
+                                          Gio.SubprocessFlags.STDERR_PIPE)
+            except GLib.Error as e:
+                self.done_apply(False, e.message)
+                return
+            proc.communicate_utf8_async(None, None, self.on_applied)
+
+        def on_applied(self, proc, res):
+            try:
+                _, out, err = proc.communicate_utf8_finish(res)
+                ok = proc.get_exit_status() == 0
+                msg = (out or "").strip() if ok else (
+                    "Not changed: authentication was cancelled" if proc.get_exit_status() in (126, 127)
+                    else (err or out or "failed").strip())
+            except GLib.Error as e:
+                ok, msg = False, e.message
+            self.done_apply(ok, msg)
+
+        def done_apply(self, ok, msg):
+            self.busy = False
+            self.apply_btn.set_sensitive(True)
+            self.toasts.add_toast(Adw.Toast(title=("Applied: " if ok else "") + msg, timeout=4))
+            self.load_limits()
+
+        # readings
+        def reset_peaks(self, *_):
+            self.peak_w, self.min_v = 0.0, None
+            self.row_warn.set_visible(False)
+
+        def sample(self):
+            s = self.hw.snapshot() if not self.acc else self.fast_snapshot()
+            self.acc.append(s)
+            if s["in_w"] is not None:
+                self.peak_w = max(self.peak_w, s["in_w"])
+            if s.get("in_v"):
+                self.min_v = s["in_v"] if self.min_v is None else min(self.min_v, s["in_v"])
+            if len(self.acc) >= 4:
+                self.update_ui()
+            return True
+
+        def fast_snapshot(self):
+            """Between the once-a-second full readings: only the rails (peak and lowest voltage)."""
+            s = dict(self.acc[0])
+            if self.hw.measured:
+                for k in ("in", "gpu", "cpu"):
+                    r = self.hw.read_rail(k)
+                    s[k + "_v"], s[k + "_w"] = (r[0], r[0] * r[1]) if r else (None, None)
+            return s
+
+        def update_ui(self):
+            acc, self.acc = self.acc, []
+            avg = lambda k: (sum(a[k] for a in acc if a[k] is not None) /
+                             max(1, sum(1 for a in acc if a[k] is not None)))
+            s = acc[0]
+            tin, tg, tc = avg("in_w"), avg("gpu_w"), avg("cpu_w")
+            self.hist.append((tin, tg, tc))
+            self.hist = self.hist[-HISTORY:]
+            self.graph.queue_draw()
+            est = "" if self.hw.measured else "≈ "
+            self.row_in.value.set_label(f"{est}{tin:.2f} W")
+            if s.get("in_v"):
+                self.row_in.set_subtitle(f"{s['in_v']:.2f} V · {tin / s['in_v']:.2f} A")
+            self.row_gpu.value.set_label(f"{est}{tg:.2f} W")
+            self.row_cpu.value.set_label(f"{est}{tc:.2f} W")
+            self.row_rest.value.set_label(f"{est}{max(0.0, tin - tg - tc):.2f} W")
+            peak = f"{self.peak_w:.2f} W"
+            if self.min_v is not None:
+                peak += f" · lowest input {self.min_v:.2f} V"
+            self.row_peak.set_subtitle(peak + " (since start)")
+            if self.min_v is not None and self.min_v < LOW_VOLTS:
+                self.row_warn.set_title(f"Input voltage dropped to {self.min_v:.2f} V")
+                self.row_warn.set_subtitle("The supply or its cable can't keep up. Lower the limits, "
+                                           "or use a 5 V 4 A barrel supply (jumper J48).")
+                self.row_warn.set_visible(True)
+            self.row_ncpu.value.set_label(f"{mhz(s['cpu_cur'])}")
+            self.row_ncpu.set_subtitle(f"{s['cores']} of {self.hw.ncpu} cores · "
+                                       f"{100 * s['cpu_util']:.0f}% busy · max {mhz(s['cpu_max'])}")
+            if s["gpu_cur"] is None or s["gpu_gated"]:
+                self.row_ngpu.value.set_label("off")
+                self.row_ngpu.set_subtitle("power-gated while idle")
+            else:
+                self.row_ngpu.value.set_label(mhz(s["gpu_cur"], True))
+                self.row_ngpu.set_subtitle(f"{100 * (s['gpu_load'] or 0):.0f}% busy · max "
+                                           f"{mhz(s['gpu_max'], True)}")
+            t = s["temps"]
+            self.row_temp.value.set_label(f"{max(t.values()):.0f} °C" if t else "")
+            self.row_temp.set_subtitle(" · ".join(f"{k.upper()} {v:.0f} °C" for k, v in sorted(t.items())))
+            if self.row_fan:
+                pwm = s["fan"] or 0
+                self.row_fan.value.set_label(f"{100 * pwm / 255:.0f} %")
+
+        def draw_graph(self, area, cr, w, h):
+            fg = area.get_style_context().get_color()
+            top = max([8.0] + [x for row in self.hist for x in row if x is not None])
+            top = 2 * int(top / 2 + 0.999)
+            left, bottom = 34, 18
+            pw, ph = w - left - 4, h - bottom - 10
+            cr.set_font_size(10)
+            for i in range(0, int(top) + 1, 2):
+                y = 10 + ph - ph * i / top
+                cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.12)
+                cr.move_to(left, y)
+                cr.line_to(left + pw, y)
+                cr.stroke()
+                cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.6)
+                cr.move_to(2, y + 3)
+                cr.show_text(f"{i} W")
+            cr.move_to(left, h - 4)
+            cr.show_text(f"last {HISTORY // 60} min")
+            x = left + pw - 150
+            for name, label, rgb in SERIES:
+                cr.set_source_rgb(*rgb)
+                cr.rectangle(x, h - 12, 10, 8)
+                cr.fill()
+                cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.8)
+                cr.move_to(x + 13, h - 4)
+                cr.show_text(label)
+                x += 50
+            n = len(self.hist)
+            if n < 2:
+                return
+            for idx, (name, label, rgb) in enumerate(SERIES):
+                cr.set_source_rgb(*rgb)
+                cr.set_line_width(2 if idx == 0 else 1.5)
+                for j, row in enumerate(self.hist):
+                    px = left + pw - (n - 1 - j) * pw / (HISTORY - 1)
+                    py = 10 + ph - ph * min(row[idx] or 0, top) / top
+                    (cr.line_to if j else cr.move_to)(px, py)
+                cr.stroke()
+
+    class App(Adw.Application):
+        def __init__(self):
+            super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+        def do_activate(self):
+            win = self.get_active_window() or Window(self)
+            win.present()
+
+    return App().run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("status", "watch"):
+        sys.exit(cli(sys.argv[1]))
+    if len(sys.argv) > 1:
+        print(__doc__.strip())
+        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 2)
+    sys.exit(run_app())

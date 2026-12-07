@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Nano Power
+Comment=Power use per rail, and CPU/GPU limits for the Jetson Nano
+Exec=nano-power
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;Settings;
+Keywords=power;watts;cpu;gpu;frequency;clock;limit;jetson;nano;
